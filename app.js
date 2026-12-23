@@ -28,7 +28,14 @@ async function call(fn, args) {
   return data;
 }
 
-async function render() {
+let rendering = null;
+function render() {
+  // never run two renders at the same time
+  rendering = (rendering || Promise.resolve()).then(doRender, doRender);
+  return rendering;
+}
+
+async function doRender() {
   out.textContent = '';
   const { data: { session } } = await sb.auth.getSession();
 
@@ -44,7 +51,7 @@ async function render() {
 
   out.appendChild(el('p', 'Connecté : ' + session.user.email));
   const so = el('button', 'Se déconnecter');
-  so.onclick = async () => { await sb.auth.signOut(); render(); };
+  so.onclick = async () => { await sb.auth.signOut(); };
   out.appendChild(so);
 
   try {
@@ -60,5 +67,7 @@ async function render() {
   }
 }
 
-sb.auth.onAuthStateChange(() => setTimeout(render, 0));
-render();
+// One render per real sign-in change (INITIAL_SESSION fires on load); token refreshes don't redraw.
+sb.auth.onAuthStateChange((event) => {
+  if (['INITIAL_SESSION', 'SIGNED_IN', 'SIGNED_OUT'].includes(event)) setTimeout(render, 0);
+});
