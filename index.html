@@ -2,20 +2,86 @@
 <html lang="fr">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' https://cdn.jsdelivr.net; connect-src https://htchaucctyjirvuvejmj.supabase.co; style-src 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
-<title>Finances - test</title>
+<meta name="theme-color" content="#1f3a5f">
+<title>Finances</title>
 <style>
-  body { font-family: system-ui, sans-serif; max-width: 900px; margin: 1rem auto; padding: 0 1rem; }
-  button { font-size: 1rem; padding: .5rem 1rem; margin: .25rem 0; }
-  pre { background: #f4f4f4; padding: .75rem; overflow: auto; font-size: .8rem; max-height: 22rem; }
-  .err { color: #b00020; }
+  :root { --bg:#f5f6f8; --card:#fff; --ink:#1d2330; --muted:#6b7280; --line:#e5e7eb; --brand:#1f3a5f; --neg:#b42318; --pos:#067647; --warn:#b54708; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background:var(--bg); color:var(--ink); font-size:15px; }
+  header { position:sticky; top:0; z-index:5; background:var(--brand); color:#fff; padding:.7rem 1rem; display:flex; align-items:center; gap:.6rem; }
+  header h1 { font-size:1.05rem; margin:0; flex:1; }
+  header select, header button { font-size:.85rem; }
+  main { max-width:960px; margin:0 auto; padding:.8rem .8rem 5.5rem; }
+  nav { position:fixed; bottom:0; left:0; right:0; background:#fff; border-top:1px solid var(--line); display:flex; z-index:5; padding-bottom:env(safe-area-inset-bottom); }
+  nav button { flex:1; border:0; background:none; padding:.75rem .2rem; font-size:.9rem; color:var(--muted); }
+  nav button.on { color:var(--brand); font-weight:600; }
+  nav button.add { color:#fff; background:var(--brand); font-weight:600; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:.8rem; margin-bottom:.8rem; }
+  .card h2 { font-size:1rem; margin:0 0 .6rem; }
+  .kpi { display:grid; grid-template-columns:repeat(auto-fill,minmax(150px,1fr)); gap:.5rem; }
+  .kpi div { background:var(--bg); border-radius:8px; padding:.5rem .6rem; }
+  .kpi small { display:block; color:var(--muted); font-size:.75rem; }
+  .kpi b { font-size:1.05rem; }
+  .scroll { overflow-x:auto; }
+  table { border-collapse:collapse; width:100%; font-size:.85rem; }
+  th, td { text-align:left; padding:.4rem .45rem; border-bottom:1px solid var(--line); white-space:nowrap; }
+  td.num, th.num { text-align:right; }
+  tr.click { cursor:pointer; }
+  tr.click:hover { background:#f0f4fa; }
+  .neg { color:var(--neg); } .pos { color:var(--pos); }
+  .more { margin-top:.4rem; }
+  .op { display:flex; gap:.6rem; align-items:center; padding:.6rem .2rem; border-bottom:1px solid var(--line); cursor:pointer; }
+  .op .main { flex:1; min-width:0; }
+  .op .t { font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .op .s { color:var(--muted); font-size:.8rem; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .op .a { font-weight:600; white-space:nowrap; }
+  .op.deleted { opacity:.5; text-decoration:line-through; }
+  .tag { display:inline-block; font-size:.7rem; padding:.05rem .35rem; border-radius:6px; background:#eef2f7; color:var(--muted); margin-left:.3rem; }
+  .tag.warn { background:#fff4e5; color:var(--warn); }
+  label { display:block; font-size:.8rem; color:var(--muted); margin:.6rem 0 .2rem; }
+  input, select, textarea { width:100%; font-size:1rem; padding:.55rem; border:1px solid #cfd4dc; border-radius:8px; background:#fff; color:var(--ink); }
+  textarea { min-height:4rem; }
+  .row { display:flex; gap:.5rem; } .row > * { flex:1; }
+  .seg { display:flex; border:1px solid #cfd4dc; border-radius:8px; overflow:hidden; }
+  .seg button { flex:1; border:0; padding:.55rem; background:#fff; font-size:.95rem; }
+  .seg button.on { background:var(--brand); color:#fff; }
+  .btn { display:inline-block; border:0; border-radius:8px; padding:.65rem 1rem; font-size:.95rem; background:var(--brand); color:#fff; cursor:pointer; }
+  .btn.light { background:#eef2f7; color:var(--ink); }
+  .btn.danger { background:#fde8e8; color:var(--neg); }
+  .btn[disabled] { opacity:.5; }
+  .actions { display:flex; gap:.5rem; flex-wrap:wrap; margin-top:1rem; }
+  .muted { color:var(--muted); font-size:.85rem; }
+  .lock { background:#fff4e5; color:var(--warn); padding:.5rem .6rem; border-radius:8px; font-size:.85rem; margin:.5rem 0; }
+  dl { display:grid; grid-template-columns:auto 1fr; gap:.3rem .8rem; margin:.4rem 0; font-size:.9rem; }
+  dt { color:var(--muted); } dd { margin:0; word-break:break-word; }
+  .comment { border-left:3px solid var(--line); padding:.2rem .6rem; margin:.4rem 0; }
+  .comment small { color:var(--muted); }
+  #sheet { position:fixed; inset:0; background:rgba(15,23,42,.45); z-index:10; display:none; align-items:flex-end; justify-content:center; }
+  #sheet.open { display:flex; }
+  #sheet .panel { background:#fff; width:100%; max-width:640px; max-height:92vh; overflow:auto; border-radius:14px 14px 0 0; padding:1rem 1rem 1.5rem; }
+  #sheet .close { float:right; border:0; background:none; font-size:1.4rem; line-height:1; cursor:pointer; }
+  #toast { position:fixed; left:50%; bottom:4.8rem; transform:translateX(-50%); background:#111827; color:#fff; padding:.6rem 1rem; border-radius:8px; font-size:.9rem; display:none; z-index:20; max-width:90vw; }
+  #toast.err { background:var(--neg); }
+  .center { text-align:center; padding:3rem 1rem; }
+  @media (min-width:700px) { #sheet { align-items:center; } #sheet .panel { border-radius:14px; } }
 </style>
 </head>
 <body>
-<h1>Finances - test d'accès</h1>
-<div id="out">Chargement…</div>
+<header>
+  <h1 id="title">Finances</h1>
+  <span id="who"></span>
+</header>
+<main id="main"><div class="center muted">Chargement…</div></main>
+<nav id="nav" hidden>
+  <button data-tab="dash">Tableau</button>
+  <button data-tab="ops">Opérations</button>
+  <button data-tab="add" class="add">+ Saisir</button>
+</nav>
+<div id="sheet"><div class="panel" id="panel"></div></div>
+<div id="toast"></div>
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.121.0/dist/umd/supabase.js"
         integrity="sha384-8iyj9fdzaHyaEbnrpV+/XO7DfQDpyCLUCXjvf8ZUSCdo2V6Tl2aFEkgp+PKsaN+p"
         crossorigin="anonymous"></script>

@@ -1,5 +1,8 @@
-// Test page: Google sign-in, then calls the api functions (read only).
-// The publishable key is public by design; access is decided by the database.
+// Finances - page for people with access (Maia, Janko, later others).
+// The publishable key is public by design. Everything this page may see or do is decided
+// by the database (schema api + rulebook in schema access). No secret lives here.
+'use strict';
+
 const SUPABASE_URL = 'https://htchaucctyjirvuvejmj.supabase.co';
 const SUPABASE_KEY = 'sb_publishable_uFMvWba9-gaCQh-RCGhPNQ_aCV3oxyZ';
 
@@ -8,66 +11,348 @@ const sb = supabase.createClient(SUPABASE_URL, SUPABASE_KEY, {
   auth: { flowType: 'pkce', persistSession: true, autoRefreshToken: true, detectSessionInUrl: true }
 });
 
-const out = document.getElementById('out');
+const S = { me: null, entity: null, lookups: {}, tab: 'dash', search: '', showDeleted: false };
+const $ = (id) => document.getElementById(id);
 
-function el(tag, text, cls) {
+// ---------- small DOM helper (text only, never HTML from data) ----------
+function h(tag, attrs, ...kids) {
   const e = document.createElement(tag);
-  if (text !== undefined) e.textContent = text;
-  if (cls) e.className = cls;
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v === null || v === undefined || v === false) continue;
+    if (k.startsWith('on')) e.addEventListener(k.slice(2), v);
+    else if (k === 'class') e.className = v;
+    else e.setAttribute(k, v === true ? '' : v);
+  }
+  for (const k of kids.flat()) {
+    if (k === null || k === undefined || k === false) continue;
+    e.appendChild(k instanceof Node ? k : document.createTextNode(String(k)));
+  }
   return e;
 }
 
-function block(title, data, isErr) {
-  out.appendChild(el('h3', title));
-  out.appendChild(el('pre', typeof data === 'string' ? data : JSON.stringify(data, null, 2), isErr ? 'err' : ''));
+// ---------- formatting (French / EU) ----------
+const EUR = new Intl.NumberFormat('fr-FR', { style: 'currency', currency: 'EUR' });
+const MONTH = new Intl.DateTimeFormat('fr-FR', { month: 'short', year: 'numeric' });
+function fmt(v, f) {
+  if (v === null || v === undefined || v === '') return '';
+  switch (f) {
+    case 'eur': return EUR.format(Number(v));
+    case 'int': return String(Math.round(Number(v)));
+    case 'pct': return (Number(v) <= 1.5 ? Number(v) * 100 : Number(v)).toLocaleString('fr-FR', { maximumFractionDigits: 1 }) + ' %';
+    case 'date': { const [y, m, d] = String(v).slice(0, 10).split('-'); return d ? `${d}.${m}.${y}` : String(v); }
+    case 'month': { const d = new Date(String(v).slice(0, 10) + 'T12:00:00'); return isNaN(d) ? String(v) : MONTH.format(d); }
+    default: return String(v);
+  }
+}
+const sign = (v) => (Number(v) < 0 ? 'neg' : Number(v) > 0 ? 'pos' : '');
+const today = () => new Date().toISOString().slice(0, 10);
+
+// ---------- messages ----------
+const ERR = [
+  [/payment method not allowed/, 'Ce moyen de paiement ne vous est pas autorisé.'],
+  [/synced with Janko/, 'Ligne synchronisée avec les comptes de Janko : modification impossible ici.'],
+  [/transfer or linked pair/, 'Virement ou paire liée : demandez à Janko.'],
+  [/forecast rows/, 'Les prévisions sont générées par des règles.'],
+  [/entered by someone else/, 'Ligne saisie par quelqu\'un d\'autre.'],
+  [/read only|no edit right/, 'Accès en lecture seule.'],
+  [/access denied/, 'Accès refusé.'],
+  [/not signed in|JWT/, 'Session expirée : reconnectez-vous.'],
+  [/amount required/, 'Montant obligatoire.'],
+  [/invalid date/, 'Date invalide.'],
+  [/row is deleted/, 'Ligne supprimée : restaurez-la d\'abord.'],
+  [/Failed to fetch|NetworkError/, 'Pas de connexion. Réessayez.'],
+];
+function nice(msg) { for (const [re, t] of ERR) if (re.test(msg)) return t; return msg; }
+let toastTimer;
+function toast(msg, isErr) {
+  const t = $('toast'); t.textContent = msg; t.className = isErr ? 'err' : ''; t.style.display = 'block';
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => (t.style.display = 'none'), isErr ? 6000 : 2500);
 }
 
 async function call(fn, args) {
   const { data, error } = await sb.rpc(fn, args || {});
-  if (error) throw new Error(error.message);
+  if (error) throw new Error(nice(error.message || String(error)));
   return data;
 }
 
-let rendering = null;
-function render() {
-  // never run two renders at the same time
-  rendering = (rendering || Promise.resolve()).then(doRender, doRender);
-  return rendering;
+// ---------- sheet (detail / forms) ----------
+function openSheet(...content) {
+  const p = $('panel'); p.textContent = '';
+  p.appendChild(h('button', { class: 'close', 'aria-label': 'Fermer', onclick: closeSheet }, '×'));
+  content.forEach((c) => p.appendChild(c));
+  $('sheet').classList.add('open');
 }
+function closeSheet() { $('sheet').classList.remove('open'); }
+$('sheet').addEventListener('click', (e) => { if (e.target.id === 'sheet') closeSheet(); });
+
+// ---------- app shell ----------
+let rendering = null;
+function render() { rendering = (rendering || Promise.resolve()).then(doRender, doRender); return rendering; }
 
 async function doRender() {
-  out.textContent = '';
+  const main = $('main');
   const { data: { session } } = await sb.auth.getSession();
-
   if (!session) {
-    const b = el('button', 'Se connecter avec Google');
-    b.onclick = () => sb.auth.signInWithOAuth({
-      provider: 'google',
-      options: { redirectTo: window.location.origin + window.location.pathname }
-    });
-    out.appendChild(b);
+    $('nav').hidden = true; $('who').textContent = ''; $('title').textContent = 'Finances';
+    main.textContent = '';
+    main.appendChild(h('div', { class: 'center' },
+      h('p', {}, 'Connectez-vous avec votre compte Google.'),
+      h('button', { class: 'btn', onclick: () => sb.auth.signInWithOAuth({
+        provider: 'google', options: { redirectTo: location.origin + location.pathname } }) }, 'Se connecter avec Google')));
     return;
   }
-
-  out.appendChild(el('p', 'Connecté : ' + session.user.email));
-  const so = el('button', 'Se déconnecter');
-  so.onclick = async () => { await sb.auth.signOut(); };
-  out.appendChild(so);
-
   try {
-    const me = await call('me');
-    block('me()', me);
-    if (me.entities.length) block('lookups(' + me.entities[0].entity + ')', await call('lookups', { p_entity: me.entities[0].entity }));
-    for (const w of me.widgets.slice(0, 3)) {
-      try { block('widget: ' + w.label, await call('widget', { p_widget_key: w.widget_key || w.key })); }
-      catch (e) { block('widget: ' + w.label, e.message, true); }
+    if (!S.me) {
+      S.me = await call('me');
+      if (!S.me.entities.length) throw new Error('Aucun accès configuré pour ce compte.');
+      S.entity = S.entity || S.me.entities[0].entity;
     }
   } catch (e) {
-    block('Erreur', e.message, true);
+    main.textContent = '';
+    main.appendChild(h('div', { class: 'center' }, h('p', {}, e.message),
+      h('button', { class: 'btn light', onclick: signOut }, 'Se déconnecter')));
+    return;
+  }
+  drawHeader();
+  $('nav').hidden = false;
+  showTab(S.tab);
+}
+
+async function signOut() { S.me = null; S.lookups = {}; await sb.auth.signOut(); }
+
+function grant() { return S.me.entities.find((x) => x.entity === S.entity); }
+function canWrite() { return grant().role === 'editor'; }
+
+function drawHeader() {
+  const g = grant();
+  $('title').textContent = g.label;
+  const who = $('who'); who.textContent = '';
+  if (S.me.entities.length > 1) {
+    const sel = h('select', { onchange: (e) => { S.entity = e.target.value; render(); } },
+      S.me.entities.map((x) => h('option', { value: x.entity, selected: x.entity === S.entity }, x.label)));
+    who.appendChild(sel);
+  }
+  who.appendChild(h('button', { class: 'btn light', style: 'padding:.3rem .6rem;margin-left:.4rem', onclick: signOut, title: S.me.name }, 'Quitter'));
+  document.querySelectorAll('nav button').forEach((b) => {
+    b.onclick = () => (b.dataset.tab === 'add' ? openForm() : showTab(b.dataset.tab));
+    if (b.dataset.tab === 'add') b.hidden = !canWrite();
+  });
+}
+
+function showTab(tab) {
+  S.tab = tab;
+  document.querySelectorAll('nav button').forEach((b) => b.classList.toggle('on', b.dataset.tab === tab));
+  if (tab === 'ops') drawOps(); else drawDash();
+}
+
+// ---------- dashboard ----------
+async function drawDash() {
+  const main = $('main'); main.textContent = '';
+  const widgets = S.me.widgets.filter((w) => w.entity === S.entity);
+  if (!widgets.length) { main.appendChild(h('div', { class: 'center muted' }, 'Aucun élément de tableau de bord.')); return; }
+  const slots = widgets.map((w) => {
+    const c = h('section', { class: 'card' }, h('h2', {}, w.label), h('div', { class: 'muted' }, 'Chargement…'));
+    main.appendChild(c); return [w, c];
+  });
+  for (const [w, c] of slots) {
+    try { fillWidget(c, await call('widget', { p_widget_key: w.key })); }
+    catch (e) { c.lastChild.textContent = e.message; }
   }
 }
 
-// One render per real sign-in change (INITIAL_SESSION fires on load); token refreshes don't redraw.
+function fillWidget(card, d) {
+  card.lastChild.remove();
+  const rows = d.rows || [];
+  const cols = d.columns || (rows[0] ? Object.keys(rows[0]).map((c) => ({ col: c, label: c, fmt: 'text' })) : []);
+  if (!rows.length) { card.appendChild(h('div', { class: 'muted' }, 'Rien à afficher.')); return; }
+  if (d.display === 'kpi') {
+    const r = rows[0];
+    card.appendChild(h('div', { class: 'kpi' }, cols.map((c) =>
+      h('div', {}, h('small', {}, c.label), h('b', { class: c.fmt === 'eur' ? sign(r[c.col]) : '' }, fmt(r[c.col], c.fmt) || '–')))));
+    return;
+  }
+  const LIMIT = 12; let shown = LIMIT;
+  const wrap = h('div', { class: 'scroll' });
+  const more = h('button', { class: 'btn light more' });
+  const draw = () => {
+    wrap.textContent = '';
+    const num = (c) => ['eur', 'int', 'pct'].includes(c.fmt);
+    wrap.appendChild(h('table', {},
+      h('thead', {}, h('tr', {}, cols.map((c) => h('th', { class: num(c) ? 'num' : '' }, c.label)))),
+      h('tbody', {}, rows.slice(0, shown).map((r) => h('tr', {
+        class: r.transaction_id ? 'click' : '', onclick: r.transaction_id ? () => openDetail(r.transaction_id) : null },
+        cols.map((c) => h('td', { class: (num(c) ? 'num ' : '') + (c.fmt === 'eur' ? sign(r[c.col]) : '') }, fmt(r[c.col], c.fmt))))))));
+    more.hidden = rows.length <= shown;
+    more.textContent = `Afficher plus (${rows.length - shown})`;
+  };
+  more.onclick = () => { shown += 50; draw(); };
+  card.appendChild(wrap); card.appendChild(more); draw();
+}
+
+// ---------- operations list ----------
+let searchTimer;
+async function drawOps() {
+  const main = $('main'); main.textContent = '';
+  const list = h('div', {}, h('div', { class: 'muted' }, 'Chargement…'));
+  const search = h('input', { type: 'search', placeholder: 'Rechercher (tiers, catégorie, note, montant)…', value: S.search,
+    oninput: (e) => { S.search = e.target.value; clearTimeout(searchTimer); searchTimer = setTimeout(() => loadOps(list), 350); } });
+  const del = h('label', { style: 'display:flex;gap:.4rem;align-items:center;margin:.5rem 0' },
+    h('input', { type: 'checkbox', style: 'width:auto', checked: S.showDeleted, onchange: (e) => { S.showDeleted = e.target.checked; loadOps(list); } }),
+    'Afficher les lignes supprimées');
+  main.appendChild(h('section', { class: 'card' }, search, del, list));
+  loadOps(list);
+}
+
+async function loadOps(list) {
+  try {
+    const ops = await call('operations', { p_entity: S.entity, p_limit: 200, p_include_deleted: S.showDeleted, p_search: S.search || null });
+    list.textContent = '';
+    if (!ops.length) { list.appendChild(h('div', { class: 'muted' }, 'Aucune opération.')); return; }
+    ops.forEach((o) => list.appendChild(h('div', { class: 'op' + (o.deleted_at ? ' deleted' : ''), onclick: () => openDetail(o.transaction_id) },
+      h('div', { class: 'main' },
+        h('div', { class: 't' }, o.contra_account || o.sub_category || '(sans tiers)',
+          o.phase === 'PENDING' ? h('span', { class: 'tag warn' }, 'en attente') : null,
+          o.to_review ? h('span', { class: 'tag warn' }, 'à vérifier') : null,
+          o.n_comments > 0 ? h('span', { class: 'tag' }, `💬 ${o.n_comments}`) : null,
+          o.lock_reason ? h('span', { class: 'tag' }, '🔒') : null),
+        h('div', { class: 's' }, `${fmt(o.date_action, 'date')} · ${o.sub_category} · ${o.payment_method}${o.entered_by ? ' · ' + o.entered_by : ''}`)),
+      h('div', { class: 'a ' + sign(o.amount) }, fmt(o.amount, 'eur')))));
+  } catch (e) { list.textContent = ''; list.appendChild(h('div', { class: 'muted' }, e.message)); }
+}
+
+function refresh() { if (S.tab === 'ops') drawOps(); else drawDash(); }
+
+// ---------- detail ----------
+async function openDetail(id) {
+  openSheet(h('div', { class: 'muted' }, 'Chargement…'));
+  let o;
+  try { o = await call('operation', { p_entity: S.entity, p_transaction_id: id }); }
+  catch (e) { openSheet(h('p', {}, e.message)); return; }
+  const F = [['Date', fmt(o.date_action, 'date')], ['Date banque', fmt(o.date_accounting, 'date') || '—'],
+    ['Montant', fmt(o.amount, 'eur')], ['Moyen', o.payment_method], ['Tiers', o.contra_account || '—'],
+    ['Catégorie', o.sub_category], ['Note', o.note || '—'], ['Libellé banque', o.description || '—'],
+    ['Statut', { EXECUTED: 'Exécutée', PENDING: 'En attente de la banque', FORECAST: 'Prévision' }[o.phase] || o.phase],
+    ['Saisie par', o.entered_by], ['N°', o.transaction_id]];
+  const actions = h('div', { class: 'actions' });
+  if (!o.lock_reason) {
+    if (o.deleted_at) actions.appendChild(h('button', { class: 'btn', onclick: () => act('restore_operation', o.transaction_id, 'Ligne restaurée') }, 'Restaurer'));
+    else {
+      actions.appendChild(h('button', { class: 'btn', onclick: () => openForm(o) }, 'Modifier'));
+      actions.appendChild(h('button', { class: 'btn danger', onclick: () => {
+        if (confirm('Supprimer cette ligne ? (elle reste restaurable)')) act('delete_operation', o.transaction_id, 'Ligne supprimée');
+      } }, 'Supprimer'));
+    }
+  }
+  const comments = h('div', {}, (o.comments || []).map((c) =>
+    h('div', { class: 'comment' }, h('div', {}, c.body), h('small', {}, `${c.by} · ${new Date(c.at).toLocaleString('fr-FR')}`))));
+  const box = h('textarea', { placeholder: 'Ajouter un commentaire…', maxlength: '2000' });
+  const send = h('button', { class: 'btn light', onclick: async () => {
+    if (!box.value.trim()) return;
+    send.disabled = true;
+    try { await call('add_comment', { p_entity: S.entity, p_transaction_id: o.transaction_id, p_body: box.value }); toast('Commentaire ajouté'); openDetail(o.transaction_id); refresh(); }
+    catch (e) { toast(e.message, true); send.disabled = false; }
+  } }, 'Envoyer');
+  openSheet(
+    h('h2', { class: sign(o.amount) }, fmt(o.amount, 'eur'), o.deleted_at ? ' (supprimée)' : ''),
+    o.lock_reason ? h('div', { class: 'lock' }, '🔒 ' + o.lock_reason) : null,
+    h('dl', {}, F.flatMap(([k, v]) => [h('dt', {}, k), h('dd', {}, v)])),
+    actions,
+    h('h3', { style: 'font-size:.95rem;margin-top:1.2rem' }, 'Commentaires'),
+    comments, box, h('div', { class: 'actions' }, send));
+}
+
+async function act(fn, id, okMsg) {
+  try { await call(fn, { p_entity: S.entity, p_transaction_id: id }); toast(okMsg); closeSheet(); refresh(); }
+  catch (e) { toast(e.message, true); }
+}
+
+// ---------- entry / edit form ----------
+async function getLookups() {
+  if (!S.lookups[S.entity]) S.lookups[S.entity] = await call('lookups', { p_entity: S.entity });
+  return S.lookups[S.entity];
+}
+
+async function openForm(o) {
+  let L;
+  try { L = await getLookups(); } catch (e) { toast(e.message, true); return; }
+  const editing = !!o;
+  let isOut = editing ? Number(o.amount) < 0 : true;
+
+  const seg = h('div', { class: 'seg' });
+  const segBtns = [['Dépense', true], ['Recette', false]].map(([t, v]) => h('button', { type: 'button', onclick: () => { isOut = v; paint(); } }, t));
+  segBtns.forEach((b) => seg.appendChild(b));
+  const paint = () => segBtns.forEach((b, i) => b.classList.toggle('on', (i === 0) === isOut));
+  paint();
+
+  const amount = h('input', { type: 'text', inputmode: 'decimal', placeholder: '0,00', value: editing ? String(Math.abs(o.amount)).replace('.', ',') : '' });
+  const date = h('input', { type: 'date', value: editing ? o.date_action : today(), max: today() });
+  const pm = h('select', {}, h('option', { value: '' }, '— choisir —'),
+    L.payment_methods.map((p) => h('option', { value: p.name, selected: editing && p.name === o.payment_method }, p.name)));
+  if (editing && !L.payment_methods.some((p) => p.name === o.payment_method)) pm.appendChild(h('option', { value: o.payment_method, selected: true }, o.payment_method));
+  const dlId = 'contras';
+  const contra = h('input', { list: dlId, placeholder: 'ex. MAIF, École…', value: editing ? (o.contra_account || '') : '', autocomplete: 'off' });
+  const dl = h('datalist', { id: dlId }, L.contra_accounts.map((c) => h('option', { value: c.name })));
+  const groups = {};
+  L.sub_categories.forEach((s) => (groups[s.category] = groups[s.category] || []).push(s.name));
+  const sub = h('select', {}, h('option', { value: '' }, '— choisir —'),
+    Object.keys(groups).sort().map((g) => h('optgroup', { label: g }, groups[g].map((n) => h('option', { value: n, selected: editing && n === o.sub_category }, n)))));
+  contra.addEventListener('change', () => {
+    const c = L.contra_accounts.find((x) => x.name.toLowerCase() === contra.value.trim().toLowerCase());
+    if (c) { contra.value = c.name; if (c.default_sub_category && !sub.value) sub.value = c.default_sub_category; }
+  });
+  const bankDate = h('input', { type: 'date', value: editing ? (o.date_accounting || '') : '' });
+  const note = h('input', { type: 'text', maxlength: '500', value: editing ? (o.note || '') : '' });
+  const save = h('button', { class: 'btn', type: 'button' }, editing ? 'Enregistrer' : 'Ajouter');
+
+  save.onclick = async () => {
+    const n = Number(amount.value.replace(/\s/g, '').replace(',', '.'));
+    if (!n || n <= 0) return toast('Montant invalide (nombre positif).', true);
+    if (!pm.value) return toast('Choisissez le moyen de paiement.', true);
+    if (!sub.value) return toast('Choisissez la catégorie.', true);
+    if (contra.value.trim() && !L.contra_accounts.some((c) => c.name === contra.value.trim()))
+      return toast('Tiers inconnu : choisissez dans la liste ou laissez vide (et ajoutez-le en note).', true);
+    const amt = isOut ? -n : n;
+    save.disabled = true;
+    try {
+      if (!editing) {
+        const r = await call('add_operation', { p_entity: S.entity, p_amount: amt, p_payment_method: pm.value,
+          p_contra_account: contra.value.trim() || null, p_sub_category: sub.value, p_date_action: date.value,
+          p_date_accounting: bankDate.value || null, p_note: note.value.trim() || null, p_tag: null });
+        toast(`Ajouté (${r.phase === 'PENDING' ? 'en attente de la banque' : 'exécuté'})`);
+      } else {
+        const ch = {};
+        const put = (k, v, old) => { if ((v ?? null) !== (old ?? null)) ch[k] = v; };
+        if (Number(o.amount) !== amt) ch.amount = amt;
+        put('payment_method', pm.value, o.payment_method);
+        put('contra_account', contra.value.trim() || null, o.contra_account);
+        put('sub_category', sub.value, o.sub_category);
+        put('date_action', date.value, o.date_action);
+        put('date_accounting', bankDate.value || null, o.date_accounting);
+        put('note', note.value.trim() || null, o.note);
+        if (!Object.keys(ch).length) { toast('Aucun changement'); save.disabled = false; return; }
+        await call('update_operation', { p_entity: S.entity, p_transaction_id: o.transaction_id, p_changes: ch });
+        toast('Modifié');
+      }
+      closeSheet(); refresh();
+    } catch (e) { toast(e.message, true); save.disabled = false; }
+  };
+
+  openSheet(
+    h('h2', {}, editing ? 'Modifier l\'opération' : 'Nouvelle opération'),
+    seg,
+    h('label', {}, 'Montant (€)'), amount,
+    h('div', { class: 'row' }, h('div', {}, h('label', {}, 'Date'), date), h('div', {}, h('label', {}, 'Date banque (si connue)'), bankDate)),
+    h('label', {}, 'Moyen de paiement'), pm,
+    h('label', {}, 'Tiers'), contra, dl,
+    h('label', {}, 'Catégorie'), sub,
+    h('label', {}, 'Note'), note,
+    h('p', { class: 'muted' }, 'Carte ou virement sans date banque : la ligne reste « en attente » jusqu\'au relevé.'),
+    h('div', { class: 'actions' }, save, h('button', { class: 'btn light', type: 'button', onclick: closeSheet }, 'Annuler')));
+  if (!editing) setTimeout(() => amount.focus(), 50);
+}
+
+// ---------- start ----------
 sb.auth.onAuthStateChange((event) => {
+  if (event === 'SIGNED_OUT') { S.me = null; S.lookups = {}; }
   if (['INITIAL_SESSION', 'SIGNED_IN', 'SIGNED_OUT'].includes(event)) setTimeout(render, 0);
 });
