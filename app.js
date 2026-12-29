@@ -62,6 +62,7 @@ const ERR = [
   [/retrait:/, 'Retrait : modifiez la ligne du compte bancaire, ou supprimez puis ressaisissez.'],
   [/invalid line/, 'Une ligne du fichier est illisible : vérifiez les colonnes choisies.'],
   [/import not found/, 'Import introuvable ou déjà annulé.'],
+  [/invalid message/, 'Message vide ou trop long.'],
   [/row is deleted/, 'Ligne supprimée : restaurez-la d\'abord.'],
   [/Failed to fetch|NetworkError/, 'Pas de connexion. Réessayez.'],
 ];
@@ -128,6 +129,8 @@ function grant() { return S.me.entities.find((x) => x.entity === S.entity); }
 function canWrite() { return grant().role === 'editor'; }
 // questionnaire still to answer (for one entity, or any)
 function pendingQ(entity) { return (S.me.questionnaires || []).find((q) => !q.submitted && (!entity || q.entity === entity)); }
+// messages are shared by the people of one entity (family), but open from every space
+function channel() { const e = S.me.entities.find((x) => (x.features || []).includes('messages')); return e ? e.entity : null; }
 function feature(f) { return (grant().features || []).includes(f); }
 
 function drawHeader() {
@@ -142,11 +145,12 @@ function drawHeader() {
   who.appendChild(h('button', { class: 'btn light', style: 'padding:.3rem .6rem;margin-left:.4rem', onclick: signOut, title: S.me.name }, 'Quitter'));
   document.querySelectorAll('nav button').forEach((b) => {
     b.onclick = () => (b.dataset.tab === 'add' ? openForm() : showTab(b.dataset.tab));
+    if (b.dataset.tab === 'msg') { b.hidden = !channel(); b.textContent = S.me.unread ? `Messages (${S.me.unread})` : 'Messages'; }
     if (b.dataset.tab === 'add') b.hidden = !canWrite() || !!pendingQ(S.entity);
     if (b.dataset.tab === 'import') b.hidden = !(canWrite() && feature('import')) || !!pendingQ(S.entity);
     if (b.dataset.tab === 'ops') b.hidden = !!pendingQ(S.entity);
   });
-  if (pendingQ(S.entity) || (S.tab === 'import' && !feature('import'))) S.tab = 'dash';
+  if ((pendingQ(S.entity) && S.tab !== 'msg') || (S.tab === 'import' && !feature('import'))) S.tab = 'dash';
 }
 
 function showTab(tab) {
@@ -239,12 +243,13 @@ async function loadOps(list) {
           o.to_review ? h('span', { class: 'tag warn' }, 'à vérifier') : null,
           o.n_comments > 0 ? h('span', { class: 'tag' }, `💬 ${o.n_comments}`) : null,
           o.lock_reason ? h('span', { class: 'tag' }, '🔒') : null),
-        h('div', { class: 's' }, `${fmt(o.date_action, 'date')} · ${o.sub_category} · ${o.payment_method}${o.entered_by ? ' · ' + o.entered_by : ''}`)),
+        h('div', { class: 's' }, `${fmt(o.date_action, 'date')} · ${o.sub_category} · ${o.payment_method}${o.entered_by ? ' · ' + o.entered_by : ''}`),
+        o.note ? h('div', { class: 'n' }, o.note) : o.description ? h('div', { class: 'n muted' }, o.description) : null),
       h('div', { class: 'a ' + sign(o.amount) }, fmt(o.amount, 'eur')))));
   } catch (e) { list.textContent = ''; list.appendChild(h('div', { class: 'muted' }, e.message)); }
 }
 
-function refresh() { if (S.tab === 'ops') drawOps(); else if (S.tab === 'import') drawImport(); else drawDash(); }
+function refresh() { if (S.tab === 'ops') drawOps(); else if (S.tab === 'import') drawImport(); else if (S.tab === 'msg') drawMessages(); else drawDash(); }
 
 // ---------- detail ----------
 async function openDetail(id) {
@@ -419,6 +424,37 @@ async function questionnaireForm(key) {
     } catch (e) { toast(e.message, true); save.disabled = false; }
   };
   return [h('h2', {}, q.title), h('p', { class: 'muted' }, q.intro), ...fields, h('div', { class: 'actions' }, save)];
+}
+
+// ---------- messages ----------
+async function drawMessages() {
+  const main = $('main'); main.textContent = '';
+  const box = h('textarea', { maxlength: '4000', 'aria-label': 'Nouveau message', placeholder: 'Une idée, un changement souhaité, une note qui manque…' });
+  box.value = S.drafts.msg || '';
+  box.addEventListener('input', () => { S.drafts.msg = box.value; });
+  const send = h('button', { class: 'btn', type: 'button', onclick: async () => {
+    if (!box.value.trim()) return;
+    send.disabled = true;
+    try { await call('add_message', { p_channel: channel(), p_body: box.value }); delete S.drafts.msg; toast('Message envoyé'); drawMessages(); }
+    catch (e) { toast(e.message, true); send.disabled = false; }
+  } }, 'Envoyer');
+  main.appendChild(h('section', { class: 'card' }, h('h2', {}, 'Messages'),
+    h('p', { class: 'muted' }, 'Visibles par Maia et Janko. Pour une opération précise, le commentaire dans sa fiche reste le plus simple.'),
+    box, h('div', { class: 'actions' }, send)));
+  const list = h('section', { class: 'card' }, h('div', { class: 'muted' }, 'Chargement…')); main.appendChild(list);
+  const change = async (id, action) => { try { await call('set_message', { p_message_id: id, p_action: action }); drawMessages(); } catch (e) { toast(e.message, true); } };
+  try {
+    const ms = await call('messages', { p_channel: channel() });
+    if (S.me.unread) { S.me.unread = 0; drawHeader(); }
+    list.textContent = '';
+    if (!ms.length) { list.appendChild(h('div', { class: 'muted' }, 'Aucun message pour le moment.')); return; }
+    ms.forEach((m) => list.appendChild(h('div', { class: 'msg' + (m.done ? ' done' : '') },
+      h('div', { class: 'b' }, m.body),
+      h('div', { class: 'f' }, h('span', { class: 'muted' }, `${m.by} · ${new Date(m.at).toLocaleString('fr-FR', { dateStyle: 'short', timeStyle: 'short' })}`),
+        m.done ? h('span', { class: 'tag' }, 'traité') : null,
+        h('button', { class: 'btn light', type: 'button', onclick: () => change(m.message_id, m.done ? 'reopen' : 'done') }, m.done ? 'Rouvrir' : 'Marquer traité'),
+        m.mine ? h('button', { class: 'btn light', type: 'button', onclick: () => { if (confirm('Supprimer ce message ?')) change(m.message_id, 'delete'); } }, 'Supprimer') : null))));
+  } catch (e) { list.textContent = e.message; }
 }
 
 // ---------- bank statement import ----------
