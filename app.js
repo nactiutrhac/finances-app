@@ -11,7 +11,7 @@ const sb = supabase.createClient(SUPABASE_URL, SUPABASE_KEY, {
   auth: { flowType: 'pkce', persistSession: true, autoRefreshToken: true, detectSessionInUrl: true }
 });
 
-const S = { me: null, entity: null, lookups: {}, tab: 'dash', search: '', showDeleted: false };
+const S = { me: null, entity: null, lookups: {}, tab: 'dash', drafts: {}, search: '', showDeleted: false };
 const $ = (id) => document.getElementById(id);
 
 // ---------- small DOM helper (text only, never HTML from data) ----------
@@ -59,6 +59,9 @@ const ERR = [
   [/not signed in|JWT/, 'Session expirée : reconnectez-vous.'],
   [/amount required/, 'Montant obligatoire.'],
   [/invalid date/, 'Date invalide.'],
+  [/retrait:/, 'Retrait : modifiez la ligne du compte bancaire, ou supprimez puis ressaisissez.'],
+  [/invalid line/, 'Une ligne du fichier est illisible : vérifiez les colonnes choisies.'],
+  [/import not found/, 'Import introuvable ou déjà annulé.'],
   [/row is deleted/, 'Ligne supprimée : restaurez-la d\'abord.'],
   [/Failed to fetch|NetworkError/, 'Pas de connexion. Réessayez.'],
 ];
@@ -105,7 +108,8 @@ async function doRender() {
     if (!S.me) {
       S.me = await call('me');
       if (!S.me.entities.length) throw new Error('Aucun accès configuré pour ce compte.');
-      S.entity = S.entity || S.me.entities[0].entity;
+      const first = pendingQ();
+      S.entity = S.entity || (first ? first.entity : S.me.entities[0].entity);
     }
   } catch (e) {
     main.textContent = '';
@@ -118,36 +122,51 @@ async function doRender() {
   showTab(S.tab);
 }
 
-async function signOut() { S.me = null; S.lookups = {}; await sb.auth.signOut(); }
+async function signOut() { S.me = null; S.entity = null; S.drafts = {}; S.lookups = {}; await sb.auth.signOut(); }
 
 function grant() { return S.me.entities.find((x) => x.entity === S.entity); }
 function canWrite() { return grant().role === 'editor'; }
+// questionnaire still to answer (for one entity, or any)
+function pendingQ(entity) { return (S.me.questionnaires || []).find((q) => !q.submitted && (!entity || q.entity === entity)); }
+function feature(f) { return (grant().features || []).includes(f); }
 
 function drawHeader() {
   const g = grant();
   $('title').textContent = g.label;
   const who = $('who'); who.textContent = '';
-  if (S.me.entities.length > 1) {
-    const sel = h('select', { onchange: (e) => { S.entity = e.target.value; render(); } },
-      S.me.entities.map((x) => h('option', { value: x.entity, selected: x.entity === S.entity }, x.label)));
-    who.appendChild(sel);
-  }
+  const many = S.me.entities.length > 1;
+  $('switch').hidden = !many;
+  $('switch').textContent = '';
+  if (many) S.me.entities.forEach((x) => $('switch').appendChild(h('button', { type: 'button', class: x.entity === S.entity ? 'on' : '',
+    'aria-pressed': String(x.entity === S.entity), onclick: () => { if (x.entity !== S.entity) { S.entity = x.entity; S.search = ''; render(); } } }, x.label)));
   who.appendChild(h('button', { class: 'btn light', style: 'padding:.3rem .6rem;margin-left:.4rem', onclick: signOut, title: S.me.name }, 'Quitter'));
   document.querySelectorAll('nav button').forEach((b) => {
     b.onclick = () => (b.dataset.tab === 'add' ? openForm() : showTab(b.dataset.tab));
-    if (b.dataset.tab === 'add') b.hidden = !canWrite();
+    if (b.dataset.tab === 'add') b.hidden = !canWrite() || !!pendingQ(S.entity);
+    if (b.dataset.tab === 'import') b.hidden = !(canWrite() && feature('import')) || !!pendingQ(S.entity);
+    if (b.dataset.tab === 'ops') b.hidden = !!pendingQ(S.entity);
   });
+  if (pendingQ(S.entity) || (S.tab === 'import' && !feature('import'))) S.tab = 'dash';
 }
 
 function showTab(tab) {
   S.tab = tab;
   document.querySelectorAll('nav button').forEach((b) => b.classList.toggle('on', b.dataset.tab === tab));
-  if (tab === 'ops') drawOps(); else drawDash();
+  refresh();
 }
 
 // ---------- dashboard ----------
 async function drawDash() {
   const main = $('main'); main.textContent = '';
+  const quest = (S.me.questionnaires || []);
+  const pending = pendingQ(S.entity);
+  if (pending) {
+    const card = h('section', { class: 'card' }, h('div', { class: 'muted' }, 'Chargement…')); main.appendChild(card);
+    try { const nodes = await questionnaireForm(pending.key); card.textContent = ''; nodes.forEach((n) => card.appendChild(n)); }
+    catch (e) { card.textContent = e.message; }
+    return;
+  }
+  const entity = S.entity;
   const widgets = S.me.widgets.filter((w) => w.entity === S.entity);
   if (!widgets.length) { main.appendChild(h('div', { class: 'center muted' }, 'Aucun élément de tableau de bord.')); return; }
   const slots = widgets.map((w) => {
@@ -155,13 +174,18 @@ async function drawDash() {
     main.appendChild(c); return [w, c];
   });
   for (const [w, c] of slots) {
-    try { fillWidget(c, await call('widget', { p_widget_key: w.key })); }
+    if (S.entity !== entity || S.tab !== 'dash') return;
+    try { fillWidget(c, await call('widget', { p_widget_key: w.key }), w.description); }
     catch (e) { c.lastChild.textContent = e.message; }
   }
+  if (S.entity !== entity || S.tab !== 'dash') return;
+  quest.filter((q) => q.submitted && q.entity === S.entity).forEach((q) =>
+    main.appendChild(h('button', { class: 'btn light', onclick: () => openQuestionnaire(q.key) }, q.title + ' : revoir mes réponses')));
 }
 
-function fillWidget(card, d) {
+function fillWidget(card, d, description) {
   card.lastChild.remove();
+  if (description && d.entity === 'maia') card.appendChild(h('p', { class: 'muted', style: 'margin:0 0 .5rem' }, description));
   const rows = d.rows || [];
   const cols = d.columns || (rows[0] ? Object.keys(rows[0]).map((c) => ({ col: c, label: c, fmt: 'text' })) : []);
   if (!rows.length) { card.appendChild(h('div', { class: 'muted' }, 'Rien à afficher.')); return; }
@@ -220,7 +244,7 @@ async function loadOps(list) {
   } catch (e) { list.textContent = ''; list.appendChild(h('div', { class: 'muted' }, e.message)); }
 }
 
-function refresh() { if (S.tab === 'ops') drawOps(); else drawDash(); }
+function refresh() { if (S.tab === 'ops') drawOps(); else if (S.tab === 'import') drawImport(); else drawDash(); }
 
 // ---------- detail ----------
 async function openDetail(id) {
@@ -310,7 +334,7 @@ async function openForm(o) {
     if (!pm.value) return toast('Choisissez le moyen de paiement.', true);
     if (!sub.value) return toast('Choisissez la catégorie.', true);
     if (contra.value.trim() && !L.contra_accounts.some((c) => c.name === contra.value.trim()))
-      return toast('Tiers inconnu : choisissez dans la liste ou laissez vide (et ajoutez-le en note).', true);
+      if (!feature('free_contra')) return toast('Tiers inconnu : choisissez dans la liste ou laissez vide (et ajoutez-le en note).', true);
     const amt = isOut ? -n : n;
     save.disabled = true;
     try {
@@ -333,6 +357,7 @@ async function openForm(o) {
         await call('update_operation', { p_entity: S.entity, p_transaction_id: o.transaction_id, p_changes: ch });
         toast('Modifié');
       }
+      if (feature('free_contra')) delete S.lookups[S.entity];
       closeSheet(); refresh();
     } catch (e) { toast(e.message, true); save.disabled = false; }
   };
@@ -349,6 +374,155 @@ async function openForm(o) {
     h('p', { class: 'muted' }, 'Carte ou virement sans date banque : la ligne reste « en attente » jusqu\'au relevé.'),
     h('div', { class: 'actions' }, save, h('button', { class: 'btn light', type: 'button', onclick: closeSheet }, 'Annuler')));
   if (!editing) setTimeout(() => amount.focus(), 50);
+}
+
+// ---------- questionnaire ----------
+async function openQuestionnaire(key) {
+  openSheet(h('div', { class: 'muted' }, 'Chargement…'));
+  try { openSheet(...await questionnaireForm(key)); } catch (e) { openSheet(h('p', {}, e.message)); }
+}
+
+async function questionnaireForm(key) {
+  const q = await call('questionnaire', { p_key: key });
+  const known = S.drafts[key] || q.answers; // unsaved answers survive a switch to the other space
+  const read = {};
+  const fields = q.questions.map((x) => {
+    const old = known[x.key];
+    const help = x.help ? h('div', { class: 'muted' }, x.help) : null;
+    if (x.type === 'choice' || x.type === 'multi') {
+      const multi = x.type === 'multi';
+      const inputs = x.options.map((o) => h('input', { type: multi ? 'checkbox' : 'radio', name: 'q_' + x.key, value: o.value,
+        checked: multi ? (old || []).includes(o.value) : old === o.value }));
+      read[x.key] = () => { const v = inputs.filter((i) => i.checked).map((i) => i.value); return multi ? (v.length ? v : null) : (v[0] || null); };
+      return h('fieldset', {}, h('legend', {}, x.label), help, x.options.map((o, i) => h('label', { class: 'opt' }, inputs[i], o.label)));
+    }
+    const el = x.type === 'longtext' ? h('textarea', { maxlength: '8000', 'aria-label': x.label }) : h('input', { type: 'text', maxlength: '300', 'aria-label': x.label });
+    el.value = old || '';
+    read[x.key] = () => el.value.trim() || null;
+    return h('fieldset', {}, h('legend', {}, x.label), help, el);
+  });
+  const save = h('button', { class: 'btn', type: 'button' }, 'Enregistrer');
+  const collect = () => {
+    const answers = {};
+    for (const k of Object.keys(read)) { const v = read[k](); if (v !== null) answers[k] = v; }
+    return answers;
+  };
+  fields.forEach((f) => ['input', 'change'].forEach((ev) => f.addEventListener(ev, () => { S.drafts[key] = collect(); })));
+  save.onclick = async () => {
+    const answers = collect();
+    save.disabled = true;
+    try {
+      await call('save_questionnaire', { p_key: key, p_answers: answers });
+      const m = S.me.questionnaires.find((y) => y.key === key); if (m) m.submitted = true;
+      delete S.drafts[key];
+      toast('Réponses enregistrées'); closeSheet(); drawHeader(); showTab(S.tab); window.scrollTo(0, 0);
+    } catch (e) { toast(e.message, true); save.disabled = false; }
+  };
+  return [h('h2', {}, q.title), h('p', { class: 'muted' }, q.intro), ...fields, h('div', { class: 'actions' }, save)];
+}
+
+// ---------- bank statement import ----------
+async function drawImport() {
+  const main = $('main'); main.textContent = '';
+  const box = h('div', {});
+  const file = h('input', { type: 'file', accept: '.csv,.txt,text/csv', 'aria-label': 'Fichier CSV' });
+  file.onchange = async () => {
+    const f = file.files[0]; if (!f) return;
+    box.textContent = '';
+    if (f.size > 5e6) { toast('Fichier trop volumineux (5 Mo maximum).', true); return; }
+    const p = BankCsv.parse(BankCsv.decode(await f.arrayBuffer()));
+    if (!p) { toast('Aucune opération trouvée. Le fichier doit être un CSV.', true); return; }
+    drawMapping(box, p, f.name);
+  };
+  main.appendChild(h('section', { class: 'card' }, h('h2', {}, 'Importer un relevé'),
+    h('p', { class: 'muted' }, 'Fichier CSV téléchargé sur le site de la banque, même pour une période passée. Une opération déjà importée n\'est jamais ajoutée deux fois.'),
+    file, box));
+
+  const d = h('input', { type: 'date', max: today(), value: today() });
+  const b = h('input', { type: 'text', inputmode: 'decimal', placeholder: '0,00' });
+  const ok = h('button', { class: 'btn light', type: 'button', onclick: async () => {
+    const v = BankCsv.amount(b.value);
+    if (v === null || !d.value) return toast('Date ou montant invalide.', true);
+    ok.disabled = true; await fixBalance(d.value, v); ok.disabled = false;
+  } }, 'Caler le solde');
+  main.appendChild(h('section', { class: 'card' }, h('h2', {}, 'Solde connu'),
+    h('p', { class: 'muted' }, 'Le solde affiché par la banque à la fin d\'un jour donné. Tous les autres soldes sont calculés à partir de lui.'),
+    h('div', { class: 'row' }, h('div', {}, h('label', {}, 'Date'), d), h('div', {}, h('label', {}, 'Solde (€)'), b)), h('div', { class: 'actions' }, ok)));
+
+  const hist = h('section', { class: 'card' }, h('h2', {}, 'Imports précédents')); main.appendChild(hist);
+  try {
+    const list = await call('imports', { p_entity: S.entity });
+    if (!list.length) hist.appendChild(h('div', { class: 'muted' }, 'Aucun import pour le moment.'));
+    list.forEach((i) => hist.appendChild(h('div', { class: 'op' + (i.undone_at ? ' deleted' : ''), style: 'cursor:default' },
+      h('div', { class: 'main' }, h('div', { class: 't' }, i.file_name || 'Relevé'),
+        h('div', { class: 's' }, `${fmt(i.imported_at, 'date')} · ${i.n_created} ajoutées · ${i.n_matched} rapprochées · ${i.n_known} déjà connues`)),
+      i.undone_at ? null : h('button', { class: 'btn light', type: 'button', onclick: async () => {
+        if (!confirm('Annuler cet import ? Les lignes qu\'il a ajoutées seront supprimées.')) return;
+        try { await call('undo_import', { p_entity: S.entity, p_import_id: i.import_id }); toast('Import annulé'); drawImport(); } catch (e) { toast(e.message, true); }
+      } }, 'Annuler'))));
+  } catch (e) { hist.appendChild(h('div', { class: 'muted' }, e.message)); }
+}
+
+async function fixBalance(date, balance) {
+  try { await call('set_known_balance', { p_entity: S.entity, p_date: date, p_balance: balance }); toast(`Solde calé : ${fmt(balance, 'eur')} au ${fmt(date, 'date')}`); return true; }
+  catch (e) { toast(e.message, true); return false; }
+}
+
+function drawMapping(box, p, name) {
+  const map = { ...p.map };
+  const preview = h('div', {});
+  const go = h('button', { class: 'btn', type: 'button' }, 'Importer');
+  let cur;
+  const pick = (key, label, optional) => {
+    const sel = h('select', { onchange: (e) => { map[key] = Number(e.target.value); show(); } },
+      h('option', { value: '-1' }, optional ? '— aucune —' : '— choisir —'),
+      p.cols.map((c, i) => h('option', { value: String(i), selected: map[key] === i }, c)));
+    return h('div', {}, h('label', {}, label), sel);
+  };
+  const show = () => {
+    cur = BankCsv.lines(p, map);
+    preview.textContent = '';
+    const l = cur.lines;
+    const sum = (f) => l.filter(f).reduce((a, x) => a + x.amount, 0);
+    go.disabled = !l.length || map.date < 0;
+    if (!l.length) { preview.appendChild(h('div', { class: 'lock' }, 'Aucune ligne lisible avec ces colonnes.')); return; }
+    const days = l.map((x) => x.d).sort();
+    preview.appendChild(h('p', {}, `${l.length} opérations du ${fmt(days[0], 'date')} au ${fmt(days[days.length - 1], 'date')}. Entrées ${fmt(sum((x) => x.amount > 0), 'eur')}, sorties ${fmt(sum((x) => x.amount < 0), 'eur')}.`));
+    if (cur.skipped) preview.appendChild(h('div', { class: 'lock' }, `${cur.skipped} lignes du fichier sans date ou sans montant seront ignorées.`));
+    preview.appendChild(h('div', { class: 'scroll' }, h('table', {},
+      h('thead', {}, h('tr', {}, h('th', {}, 'Date'), h('th', {}, 'Libellé'), h('th', { class: 'num' }, 'Montant'))),
+      h('tbody', {}, l.slice(0, 6).map((x) => h('tr', {}, h('td', {}, fmt(x.d, 'date')), h('td', {}, x.label), h('td', { class: 'num ' + sign(x.amount) }, fmt(x.amount, 'eur'))))))));
+  };
+  go.onclick = async () => {
+    go.disabled = true;
+    const { lines, end } = cur; const SIZE = 200; let id = null, res = null;
+    try {
+      for (let i = 0; i < lines.length; i += SIZE) {
+        go.textContent = `Import… ${Math.round((i / lines.length) * 100)} %`;
+        res = await call('import_statement', { p_entity: S.entity, p_file_name: name, p_import_id: id, p_lines: lines.slice(i, i + SIZE) });
+        id = res.import_id;
+      }
+    } catch (e) {
+      toast(e.message + (id ? ' Relancez le même fichier : les lignes déjà importées seront reconnues.' : ''), true);
+      go.disabled = false; go.textContent = 'Importer'; return;
+    }
+    delete S.lookups[S.entity];
+    box.textContent = '';
+    box.appendChild(h('p', {}, `${res.n_created} opérations ajoutées, ${res.n_matched} rapprochées d'une saisie, ${res.n_known} déjà connues. ${res.n_to_classify} à classer.`));
+    const acts = h('div', { class: 'actions' });
+    if (end && end.date <= today()) {
+      const b = h('button', { class: 'btn', type: 'button', onclick: async () => { b.disabled = true; if (await fixBalance(end.date, end.balance)) b.remove(); else b.disabled = false; } },
+        `Caler le solde : ${fmt(end.balance, 'eur')} au ${fmt(end.date, 'date')}`);
+      acts.appendChild(b);
+    }
+    acts.appendChild(h('button', { class: 'btn light', type: 'button', onclick: () => showTab('dash') }, 'Voir le tableau'));
+    box.appendChild(acts);
+  };
+  box.textContent = '';
+  box.appendChild(h('div', { class: 'row' }, pick('date', 'Date'), pick('label', 'Libellé')));
+  box.appendChild(h('div', { class: 'row' }, pick('amount', 'Montant (une seule colonne)', true), pick('balance', 'Solde', true)));
+  box.appendChild(h('div', { class: 'row' }, pick('debit', 'ou Débit', true), pick('credit', 'et Crédit', true)));
+  box.appendChild(preview); box.appendChild(h('div', { class: 'actions' }, go)); show();
 }
 
 // ---------- start ----------
