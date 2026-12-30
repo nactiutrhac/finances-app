@@ -128,7 +128,7 @@ async function doRender() {
   showTab(S.tab);
 }
 
-async function signOut() { S.me = null; S.entity = null; S.docs = null; S.questions = 0; S.drafts = {}; S.lookups = {}; await sb.auth.signOut(); }
+async function signOut() { S.me = null; S.entity = null; S.docs = null; S.channel = null; S.questions = 0; S.drafts = {}; S.lookups = {}; await sb.auth.signOut(); }
 
 // window "what Maia sees": a space of its own, view only
 const PREVIEW = '__preview';
@@ -137,8 +137,8 @@ function grant() { return S.me.entities.find((x) => x.entity === S.entity) || { 
 function canWrite() { return grant().role === 'editor'; }
 // questionnaire still to answer (for one entity, or any)
 function pendingQ(entity) { return (S.me.questionnaires || []).find((q) => !q.submitted && (!entity || q.entity === entity)); }
-// messages are shared by the people of one entity (family), but open from every space
-function channel() { const e = S.me.entities.find((x) => (x.features || []).includes('messages')); return e ? e.entity : null; }
+// messages are shared by the people of one entity (family, France Aufguss), but open from every space
+function hasChannel() { return S.me.entities.some((x) => (x.features || []).includes('messages')); }
 // short lines for Claude: Janko only, open from every space
 function journalOn() { return S.me.entities.some((x) => (x.features || []).includes('journal')); }
 function feature(f) { return (grant().features || []).includes(f); }
@@ -147,7 +147,9 @@ function drawHeader() {
   const g = grant();
   $('title').textContent = g.label;
   const who = $('who'); who.textContent = '';
-  const spaces = S.me.entities.concat(S.me.preview ? [{ entity: PREVIEW, label: S.me.preview }] : []);
+  // a partner's space stays out of the switch of people who have other spaces
+  const own = S.me.entities.filter((x) => !(x.features || []).includes('partner'));
+  const spaces = (own.length ? own : S.me.entities).concat(S.me.preview ? [{ entity: PREVIEW, label: S.me.preview }] : []);
   const many = spaces.length > 1;
   $('switch').hidden = !many;
   $('switch').textContent = '';
@@ -156,15 +158,15 @@ function drawHeader() {
   who.appendChild(h('button', { class: 'btn light', style: 'padding:.3rem .6rem;margin-left:.4rem', onclick: signOut, title: S.me.name }, 'Quitter'));
   document.querySelectorAll('nav button').forEach((b) => {
     b.onclick = () => (b.dataset.tab === 'add' ? openForm() : showTab(b.dataset.tab));
-    if (b.dataset.tab === 'msg') { b.hidden = !channel(); b.textContent = S.me.unread ? `Messages (${S.me.unread})` : 'Messages'; }
+    if (b.dataset.tab === 'msg') { b.hidden = !hasChannel(); b.textContent = S.me.unread ? `Messages (${S.me.unread})` : 'Messages'; }
     if (b.dataset.tab === 'add') b.hidden = !canWrite() || !!pendingQ(S.entity) || !!S.me.preview; // Janko enters with Claude
     if (b.dataset.tab === 'import') b.hidden = !(canWrite() && feature('import')) || !!pendingQ(S.entity);
     if (b.dataset.tab === 'ops') b.hidden = !!pendingQ(S.entity) || feature('overview');
-    if (b.dataset.tab === 'docs') b.hidden = !S.me.preview;
+    if (b.dataset.tab === 'docs') b.hidden = !(S.me.preview || feature('documents'));
   });
   const jb = document.querySelector('nav [data-tab=journal]');
   jb.hidden = !journalOn(); jb.textContent = S.questions ? `Saisir (${S.questions})` : 'Saisir';
-  if ((pendingQ(S.entity) && S.tab !== 'msg') || (S.tab === 'import' && !feature('import')) || (S.tab === 'ops' && feature('overview'))) S.tab = 'dash';
+  if ((pendingQ(S.entity) && S.tab !== 'msg') || (S.tab === 'docs' && !S.me.preview && !feature('documents')) || (S.tab === 'import' && !feature('import')) || (S.tab === 'ops' && feature('overview'))) S.tab = 'dash';
 }
 
 function showTab(tab) {
@@ -342,7 +344,7 @@ async function drawDocs() {
     file.value = ''; toast('Document envoyé'); load();
   };
   space.onchange = kind.onchange = load;
-  card.appendChild(h('div', { class: 'row' }, space, kind)); card.appendChild(up);
+  card.appendChild(h('div', { class: 'row' }, spaces.length > 1 ? space : null, kind)); card.appendChild(up);
   main.appendChild(h('section', { class: 'card' }, list));
   load();
 }
@@ -559,23 +561,37 @@ async function questionnaireForm(key) {
 // ---------- messages ----------
 async function drawMessages() {
   const main = $('main'); main.textContent = '';
-  const box = h('textarea', { maxlength: '4000', 'aria-label': 'Nouveau message', placeholder: 'Une idée, un changement souhaité, une note qui manque…' });
-  box.value = S.drafts.msg || '';
-  box.addEventListener('input', () => { S.drafts.msg = box.value; });
+  const wait = h('div', { class: 'muted' }, 'Chargement…'); main.appendChild(wait);
+  let chans;
+  try { chans = await call('channels'); } catch (e) { wait.textContent = e.message; return; }
+  if (S.tab !== 'msg' || !wait.isConnected) return;
+  const cur = chans.find((c) => c.channel === S.channel) || chans.find((c) => c.unread) || chans[0];
+  main.textContent = '';
+  if (!cur) return;
+  const channel = S.channel = cur.channel;
+  if (chans.length > 1) main.appendChild(h('div', { class: 'seg', role: 'group', 'aria-label': 'Conversation', style: 'margin-bottom:.8rem' }, chans.map((c) =>
+    h('button', { type: 'button', class: c === cur ? 'on' : '', 'aria-pressed': String(c === cur), onclick: () => { S.channel = c.channel; drawMessages(); } },
+      c.label.split(' (')[0] + (c.unread && c !== cur ? ` (${c.unread})` : '')))));
+  const draft = 'msg_' + channel, family = channel === 'family';
+  const box = h('textarea', { maxlength: '4000', 'aria-label': 'Nouveau message', placeholder: family ? 'Une idée, un changement souhaité, une note qui manque…' : 'Votre message…' });
+  box.value = S.drafts[draft] || '';
+  box.addEventListener('input', () => { S.drafts[draft] = box.value; });
   const send = h('button', { class: 'btn', type: 'button', onclick: async () => {
     if (!box.value.trim()) return;
     send.disabled = true;
-    try { await call('add_message', { p_channel: channel(), p_body: box.value }); delete S.drafts.msg; toast('Message envoyé'); drawMessages(); }
+    try { await call('add_message', { p_channel: channel, p_body: box.value }); delete S.drafts[draft]; toast('Message envoyé'); drawMessages(); }
     catch (e) { toast(e.message, true); send.disabled = false; }
   } }, 'Envoyer');
   main.appendChild(h('section', { class: 'card' }, h('h2', {}, 'Messages'),
-    h('p', { class: 'muted' }, 'Visibles par Maia et Janko. Pour une opération précise, le commentaire dans sa fiche reste le plus simple.'),
+    h('p', { class: 'muted' }, (cur.people.length ? `Visibles par vous et ${cur.people.join(', ')}.` : 'Visibles par vous seul pour le moment.') + (family ? ' Pour une opération précise, le commentaire dans sa fiche reste le plus simple.' : '')),
     box, h('div', { class: 'actions' }, send)));
   const list = h('section', { class: 'card' }, h('div', { class: 'muted' }, 'Chargement…')); main.appendChild(list);
   const change = async (id, action) => { try { await call('set_message', { p_message_id: id, p_action: action }); drawMessages(); } catch (e) { toast(e.message, true); } };
   try {
-    const ms = await call('messages', { p_channel: channel() });
-    if (S.me.unread) { S.me.unread = 0; drawHeader(); }
+    const ms = await call('messages', { p_channel: channel });
+    if (S.tab !== 'msg' || !list.isConnected) return;
+    const left = chans.reduce((n, c) => n + (c === cur ? 0 : c.unread), 0);
+    if (S.me.unread !== left) { S.me.unread = left; drawHeader(); }
     list.textContent = '';
     if (!ms.length) { list.appendChild(h('div', { class: 'muted' }, 'Aucun message pour le moment.')); return; }
     ms.forEach((m) => list.appendChild(h('div', { class: 'msg' + (m.done ? ' done' : '') },
