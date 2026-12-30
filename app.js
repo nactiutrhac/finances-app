@@ -37,6 +37,9 @@ function fmt(v, f) {
   if (v === null || v === undefined || v === '') return '';
   switch (f) {
     case 'eur': return EUR.format(Number(v));
+    case 'eur0': return EUR.format(Number(v)); // amount without red / green
+    case 'num': return Number(v).toLocaleString('fr-FR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    case 'hours': return Number(v).toLocaleString('fr-FR', { maximumFractionDigits: 1 }) + ' h';
     case 'int': return String(Math.round(Number(v)));
     case 'pct': return (Number(v) <= 1.5 ? Number(v) * 100 : Number(v)).toLocaleString('fr-FR', { maximumFractionDigits: 1 }) + ' %';
     case 'date': { const [y, m, d] = String(v).slice(0, 10).split('-'); return d ? `${d}.${m}.${y}` : String(v); }
@@ -123,9 +126,12 @@ async function doRender() {
   showTab(S.tab);
 }
 
-async function signOut() { S.me = null; S.entity = null; S.drafts = {}; S.lookups = {}; await sb.auth.signOut(); }
+async function signOut() { S.me = null; S.entity = null; S.docs = null; S.drafts = {}; S.lookups = {}; await sb.auth.signOut(); }
 
-function grant() { return S.me.entities.find((x) => x.entity === S.entity); }
+// window "what Maia sees": a space of its own, view only
+const PREVIEW = '__preview';
+const inPreview = () => S.entity === PREVIEW;
+function grant() { return S.me.entities.find((x) => x.entity === S.entity) || { label: `Ce que ${S.me.preview} voit`, role: 'viewer', features: ['overview'] }; }
 function canWrite() { return grant().role === 'editor'; }
 // questionnaire still to answer (for one entity, or any)
 function pendingQ(entity) { return (S.me.questionnaires || []).find((q) => !q.submitted && (!entity || q.entity === entity)); }
@@ -137,30 +143,34 @@ function drawHeader() {
   const g = grant();
   $('title').textContent = g.label;
   const who = $('who'); who.textContent = '';
-  const many = S.me.entities.length > 1;
+  const spaces = S.me.entities.concat(S.me.preview ? [{ entity: PREVIEW, label: S.me.preview }] : []);
+  const many = spaces.length > 1;
   $('switch').hidden = !many;
   $('switch').textContent = '';
-  if (many) S.me.entities.forEach((x) => $('switch').appendChild(h('button', { type: 'button', class: x.entity === S.entity ? 'on' : '',
-    'aria-pressed': String(x.entity === S.entity), onclick: () => { if (x.entity !== S.entity) { S.entity = x.entity; S.search = ''; render(); } } }, x.label)));
+  if (many) spaces.forEach((x) => $('switch').appendChild(h('button', { type: 'button', class: x.entity === S.entity ? 'on' : '',
+    'aria-pressed': String(x.entity === S.entity), onclick: () => { if (x.entity !== S.entity) { S.entity = x.entity; S.search = ''; render(); } } }, spaces.length > 2 ? x.label.split(' (')[0] : x.label)));
   who.appendChild(h('button', { class: 'btn light', style: 'padding:.3rem .6rem;margin-left:.4rem', onclick: signOut, title: S.me.name }, 'Quitter'));
   document.querySelectorAll('nav button').forEach((b) => {
     b.onclick = () => (b.dataset.tab === 'add' ? openForm() : showTab(b.dataset.tab));
     if (b.dataset.tab === 'msg') { b.hidden = !channel(); b.textContent = S.me.unread ? `Messages (${S.me.unread})` : 'Messages'; }
-    if (b.dataset.tab === 'add') b.hidden = !canWrite() || !!pendingQ(S.entity);
+    if (b.dataset.tab === 'add') b.hidden = !canWrite() || !!pendingQ(S.entity) || !!S.me.preview; // Janko enters with Claude
     if (b.dataset.tab === 'import') b.hidden = !(canWrite() && feature('import')) || !!pendingQ(S.entity);
-    if (b.dataset.tab === 'ops') b.hidden = !!pendingQ(S.entity);
+    if (b.dataset.tab === 'ops') b.hidden = !!pendingQ(S.entity) || feature('overview');
+    if (b.dataset.tab === 'docs') b.hidden = !S.me.preview;
   });
-  if ((pendingQ(S.entity) && S.tab !== 'msg') || (S.tab === 'import' && !feature('import'))) S.tab = 'dash';
+  if ((pendingQ(S.entity) && S.tab !== 'msg') || (S.tab === 'import' && !feature('import')) || (S.tab === 'ops' && feature('overview'))) S.tab = 'dash';
 }
 
 function showTab(tab) {
   S.tab = tab;
+  $('title').textContent = tab === 'docs' ? 'Documents' : grant().label;
   document.querySelectorAll('nav button').forEach((b) => b.classList.toggle('on', b.dataset.tab === tab));
   refresh();
 }
 
 // ---------- dashboard ----------
 async function drawDash() {
+  if (inPreview()) return drawPreview();
   const main = $('main'); main.textContent = '';
   const quest = (S.me.questionnaires || []);
   const pending = pendingQ(S.entity);
@@ -187,9 +197,11 @@ async function drawDash() {
     main.appendChild(h('button', { class: 'btn light', onclick: () => openQuestionnaire(q.key) }, q.title + ' : revoir mes réponses')));
 }
 
+// view only: rows of an overview or of the preview do not open anything
 function fillWidget(card, d, description) {
+  const still = inPreview() || feature('overview');
   card.lastChild.remove();
-  if (description && d.entity === 'maia') card.appendChild(h('p', { class: 'muted', style: 'margin:0 0 .5rem' }, description));
+  if (description && d.entity !== 'family') card.appendChild(h('p', { class: 'muted', style: 'margin:0 0 .5rem' }, description));
   const rows = d.rows || [];
   const cols = d.columns || (rows[0] ? Object.keys(rows[0]).map((c) => ({ col: c, label: c, fmt: 'text' })) : []);
   if (!rows.length) { card.appendChild(h('div', { class: 'muted' }, 'Rien à afficher.')); return; }
@@ -199,22 +211,134 @@ function fillWidget(card, d, description) {
       h('div', {}, h('small', {}, c.label), h('b', { class: c.fmt === 'eur' ? sign(r[c.col]) : '' }, fmt(r[c.col], c.fmt) || '–')))));
     return;
   }
+  if (d.display === 'bars') { card.appendChild(bars(rows, cols)); return; }
   const LIMIT = 12; let shown = LIMIT;
   const wrap = h('div', { class: 'scroll' });
   const more = h('button', { class: 'btn light more' });
   const draw = () => {
     wrap.textContent = '';
-    const num = (c) => ['eur', 'int', 'pct'].includes(c.fmt);
+    const num = (c) => ['eur', 'eur0', 'num', 'hours', 'int', 'pct'].includes(c.fmt);
     wrap.appendChild(h('table', {},
       h('thead', {}, h('tr', {}, cols.map((c) => h('th', { class: num(c) ? 'num' : '' }, c.label)))),
       h('tbody', {}, rows.slice(0, shown).map((r) => h('tr', {
-        class: r.transaction_id ? 'click' : '', onclick: r.transaction_id ? () => openDetail(r.transaction_id) : null },
+        class: r.transaction_id && !still ? 'click' : '', onclick: r.transaction_id && !still ? () => openDetail(r.transaction_id) : null },
         cols.map((c) => h('td', { class: (num(c) ? 'num ' : '') + (c.fmt === 'eur' ? sign(r[c.col]) : '') }, fmt(r[c.col], c.fmt))))))));
     more.hidden = rows.length <= shown;
     more.textContent = `Afficher plus (${rows.length - shown})`;
   };
   more.onclick = () => { shown += 50; draw(); };
   card.appendChild(wrap); card.appendChild(more); draw();
+}
+
+// one bar per row: value, with a mark at the planned amount (limit: more is too much, goal: more is fine)
+function bars(rows, cols) {
+  const by = (role) => cols.find((c) => c.role === role);
+  const L = by('label'), V = by('value'), lim = by('limit'), T = lim || by('goal');
+  const n = (r, c) => Math.max(0, Number(r[c.col]) || 0);
+  const max = Math.max(...rows.map((r) => Math.max(n(r, V), n(r, T)))) || 1;
+  const pc = (x) => `${Math.min(100, (x / max) * 100).toFixed(1)}%`;
+  return h('div', {}, rows.map((r) => {
+    const over = lim && n(r, V) > n(r, T) * 1.005;
+    const text = `${fmt(r[V.col], V.fmt)} / ${fmt(r[T.col], T.fmt)}`;
+    return h('div', { class: 'bar', title: `${r[L.col]} : ${V.label} ${fmt(r[V.col], V.fmt)}, ${T.label} ${fmt(r[T.col], T.fmt)}` },
+      h('div', { class: 'l' }, h('span', {}, r[L.col], over ? h('span', { class: 'tag warn' }, 'dépassé') : null), h('span', {}, text)),
+      h('div', { class: 'track', 'aria-hidden': 'true' },
+        h('div', { class: 'fill' + (over ? ' over' : ''), style: `width:${pc(n(r, V))}` }),
+        n(r, T) ? h('div', { class: 'mark', style: `left:calc(${pc(n(r, T))} - 2px)` }) : null));
+  }), h('div', { class: 'muted', style: 'margin-top:.5rem' }, `Barre : ${V.label.toLowerCase()}. Trait vertical : ${T.label.toLowerCase()}.`));
+}
+
+// ---------- what the other person sees (view only, no function) ----------
+async function drawPreview() {
+  const main = $('main'); main.textContent = '';
+  const here = () => inPreview() && S.tab === 'dash';
+  main.appendChild(h('div', { class: 'muted' }, 'Chargement…'));
+  let P;
+  try { P = await call('preview'); } catch (e) { if (here()) main.textContent = e.message; return; }
+  if (!here()) return;
+  const cur = P.entities.find((x) => x.entity === S.previewEntity) || P.entities[0];
+  if (!cur) { main.textContent = ''; return; }
+  main.textContent = '';
+  main.appendChild(h('div', { class: 'lock' }, `Vue seule de la page de ${P.name} : rien n'y est modifiable.`));
+  main.appendChild(h('div', { class: 'seg', role: 'group', 'aria-label': `Espaces de ${P.name}`, style: 'margin:.6rem 0' }, P.entities.map((x) =>
+    h('button', { type: 'button', class: x === cur ? 'on' : '', 'aria-pressed': String(x === cur), onclick: () => { S.previewEntity = x.entity; showTab('dash'); } }, x.label))));
+  if (cur.example) main.appendChild(h('div', { class: 'example' }, h('b', {}, 'EXEMPLE'), ` Chiffres inventés, pas ceux de ${P.name}.`));
+  const q = P.questionnaires.find((x) => x.entity === cur.entity);
+  if (q && !q.submitted) {
+    main.appendChild(h('details', { class: 'card' }, h('summary', {}, `En ce moment, ${P.name} voit d'abord ce questionnaire (pas encore rempli)`),
+      h('h2', { style: 'margin-top:.8rem' }, q.title), h('p', { class: 'muted' }, q.intro),
+      q.questions.map((x) => h('fieldset', { disabled: true }, h('legend', {}, x.label), x.help ? h('div', { class: 'muted' }, x.help) : null,
+        (x.options || []).map((o) => h('label', { class: 'opt' }, h('input', { type: x.type === 'multi' ? 'checkbox' : 'radio' }), o.label)),
+        x.options ? null : h('div', { class: 'muted' }, '(réponse libre)')))));
+    main.appendChild(h('p', { class: 'muted' }, 'Ensuite, son tableau :'));
+  }
+  const slots = P.widgets.filter((w) => w.entity === cur.entity).map((w) => {
+    const c = h('section', { class: 'card' }, h('h2', {}, w.label, cur.example ? h('span', { class: 'tag warn' }, 'exemple') : null), h('div', { class: 'muted' }, 'Chargement…'));
+    main.appendChild(c); return [w, c];
+  });
+  for (const [w, c] of slots) {
+    if (!here() || !c.isConnected) return;
+    try { const d = await call('preview_widget', { p_widget_key: w.key }); if (!c.isConnected) return; fillWidget(c, d, w.description); }
+    catch (e) { c.lastChild.textContent = e.message; }
+  }
+}
+
+// ---------- documents (Supabase Storage, one private bucket per space) ----------
+const KINDS = [['statements', 'Relevés bancaires'], ['csv', 'Fichiers CSV'], ['bills', 'Factures et tickets'], ['other', 'Autres']];
+async function drawDocs() {
+  const main = $('main'); main.textContent = '';
+  const card = h('section', { class: 'card' }, h('h2', {}, 'Documents'), h('div', { class: 'muted' }, 'Chargement…')); main.appendChild(card);
+  let spaces;
+  try { spaces = await call('document_spaces'); } catch (e) { card.lastChild.textContent = e.message; return; }
+  if (!spaces.length) { card.lastChild.textContent = 'Aucun espace de documents.'; return; }
+  card.lastChild.remove();
+  const space = h('select', { 'aria-label': 'Espace' }, spaces.map((x) => h('option', { value: x.bucket }, x.label)));
+  const kind = h('select', { 'aria-label': 'Type' }, KINDS.map(([v, t]) => h('option', { value: v }, t)));
+  if (S.docs) { if (spaces.some((x) => x.bucket === S.docs.bucket)) space.value = S.docs.bucket; kind.value = S.docs.kind; }
+  const list = h('div', {});
+  const date = h('input', { type: 'date', value: today() });
+  const file = h('input', { type: 'file', 'aria-label': 'Fichier' });
+  const send = h('button', { class: 'btn', type: 'button' }, 'Envoyer');
+  const up = h('div', {}, h('div', { class: 'row' }, h('div', {}, h('label', {}, 'Date du document'), date), h('div', {}, h('label', {}, 'Fichier (25 Mo maximum)'), file)), h('div', { class: 'actions' }, send));
+  let turn = 0;
+  const load = async () => {
+    const my = ++turn; const store = sb.storage.from(space.value); const k = kind.value;
+    S.docs = { bucket: space.value, kind: k };
+    up.hidden = !spaces.find((x) => x.bucket === space.value).can_upload;
+    list.textContent = 'Chargement…';
+    try {
+      const ls = async (path) => { const { data, error } = await store.list(path, { limit: 1000 }); if (error) throw new Error(nice(error.message)); return data; };
+      const top = await ls(k); const files = top.filter((x) => x.id).map((x) => [k, x]);
+      for (const y of top.filter((x) => !x.id)) (await ls(`${k}/${y.name}`)).filter((x) => x.id).forEach((x) => files.push([`${k}/${y.name}`, x]));
+      if (my !== turn) return;
+      files.sort((a, b) => (a[1].name < b[1].name ? 1 : -1));
+      list.textContent = '';
+      if (!files.length) { list.appendChild(h('div', { class: 'muted' }, 'Aucun document ici.')); return; }
+      files.forEach(([dir, f]) => list.appendChild(h('div', { class: 'op', style: 'cursor:default' },
+        h('div', { class: 'main' }, h('div', { class: 't' }, f.name), h('div', { class: 's' }, `${dir.split('/')[1] || ''} · ${Math.max(1, Math.round(((f.metadata || {}).size || 0) / 1024))} Ko`)),
+        h('button', { class: 'btn light', type: 'button', 'aria-label': `Ouvrir ${f.name}`, onclick: async () => {
+          const w = window.open('', '_blank'); // opened on the click itself, otherwise phones block it
+          const { data, error } = await store.createSignedUrl(`${dir}/${f.name}`, 60);
+          if (error) { if (w) w.close(); return toast(nice(error.message), true); }
+          if (w) { w.opener = null; w.location.replace(data.signedUrl); } else location.assign(data.signedUrl);
+        } }, 'Ouvrir'))));
+    } catch (e) { if (my === turn) list.textContent = e.message; }
+  };
+  send.onclick = async () => {
+    const f = file.files[0];
+    if (!f || !date.value) return toast('Choisissez un fichier et une date.', true);
+    if (f.size > 25 * 1024 * 1024) return toast('Fichier trop volumineux (25 Mo maximum).', true);
+    const clean = f.name.normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^\d{4}-\d{2}-\d{2}_/, '').slice(-80);
+    send.disabled = true;
+    const { error } = await sb.storage.from(space.value).upload(`${kind.value}/${date.value.slice(0, 4)}/${date.value}_${clean}`, f);
+    send.disabled = false;
+    if (error) return toast(/exists|duplicate/i.test(error.message) ? 'Un document porte déjà ce nom : renommez le fichier.' : nice(error.message), true);
+    file.value = ''; toast('Document envoyé'); load();
+  };
+  space.onchange = kind.onchange = load;
+  card.appendChild(h('div', { class: 'row' }, space, kind)); card.appendChild(up);
+  main.appendChild(h('section', { class: 'card' }, list));
+  load();
 }
 
 // ---------- operations list ----------
@@ -249,7 +373,7 @@ async function loadOps(list) {
   } catch (e) { list.textContent = ''; list.appendChild(h('div', { class: 'muted' }, e.message)); }
 }
 
-function refresh() { if (S.tab === 'ops') drawOps(); else if (S.tab === 'import') drawImport(); else if (S.tab === 'msg') drawMessages(); else drawDash(); }
+function refresh() { if (S.tab === 'ops') drawOps(); else if (S.tab === 'import') drawImport(); else if (S.tab === 'msg') drawMessages(); else if (S.tab === 'docs') drawDocs(); else drawDash(); }
 
 // ---------- detail ----------
 async function openDetail(id) {

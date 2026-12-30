@@ -73,6 +73,15 @@
   #sheet .close { float:right; border:0; background:none; font-size:1.4rem; line-height:1; cursor:pointer; }
   #toast { position:fixed; left:50%; bottom:4.8rem; transform:translateX(-50%); background:#111827; color:#fff; padding:.6rem 1rem; border-radius:8px; font-size:.9rem; display:none; z-index:20; max-width:90vw; }
   #toast.err { background:var(--neg); }
+  .bar { padding:.4rem 0; }
+  .bar .l { display:flex; justify-content:space-between; gap:.6rem; font-size:.88rem; margin-bottom:.25rem; }
+  .bar .l > span:last-child { white-space:nowrap; font-variant-numeric:tabular-nums; }
+  .track { position:relative; height:8px; background:var(--bg); border-radius:4px; }
+  .fill { height:100%; background:var(--brand); border-radius:0 4px 4px 0; }
+  .fill.over { background:var(--neg); }
+  .mark { position:absolute; top:-3px; width:2px; height:14px; background:var(--ink); box-shadow:0 0 0 1px #fff; }
+  .example { border:2px dashed var(--warn); color:var(--warn); background:#fff4e5; border-radius:8px; padding:.5rem .6rem; margin:.6rem 0; }
+  summary { cursor:pointer; font-weight:600; }
   .center { text-align:center; padding:3rem 1rem; }
   [hidden] { display:none !important; }
   #switch { max-width:944px; margin:.8rem .8rem 0; }
@@ -96,6 +105,7 @@
   <button data-tab="dash">Tableau</button>
   <button data-tab="ops">Opérations</button>
   <button data-tab="import" hidden>Importer</button>
+  <button data-tab="docs" hidden>Documents</button>
   <button data-tab="msg" hidden>Messages</button>
   <button data-tab="add" class="add">+ Saisir</button>
 </nav>
@@ -105,6 +115,6 @@
         integrity="sha384-8iyj9fdzaHyaEbnrpV+/XO7DfQDpyCLUCXjvf8ZUSCdo2V6Tl2aFEkgp+PKsaN+p"
         crossorigin="anonymous"></script>
 <script src="csv.js?v=2"></script>
-<script src="app.js?v=4"></script>
+<script src="app.js?v=5"></script>
 </body>
 </html>
