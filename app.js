@@ -66,6 +66,7 @@ const ERR = [
   [/invalid line/, 'Une ligne du fichier est illisible : vérifiez les colonnes choisies.'],
   [/import not found/, 'Import introuvable ou déjà annulé.'],
   [/invalid message/, 'Message vide ou trop long.'],
+  [/already recorded/, 'Déjà enregistré : écrivez une correction.'],
   [/row is deleted/, 'Ligne supprimée : restaurez-la d\'abord.'],
   [/Failed to fetch|NetworkError/, 'Pas de connexion. Réessayez.'],
 ];
@@ -114,6 +115,7 @@ async function doRender() {
       if (!S.me.entities.length) throw new Error('Aucun accès configuré pour ce compte.');
       const first = pendingQ();
       S.entity = S.entity || (first ? first.entity : S.me.entities[0].entity);
+      if (journalOn()) call('journal').then((j) => { S.questions = j.questions; if (S.me) drawHeader(); }, () => {});
     }
   } catch (e) {
     main.textContent = '';
@@ -126,7 +128,7 @@ async function doRender() {
   showTab(S.tab);
 }
 
-async function signOut() { S.me = null; S.entity = null; S.docs = null; S.channel = null; S.drafts = {}; S.lookups = {}; await sb.auth.signOut(); }
+async function signOut() { S.me = null; S.entity = null; S.docs = null; S.channel = null; S.questions = 0; S.drafts = {}; S.lookups = {}; await sb.auth.signOut(); }
 
 // window "what Maia sees": a space of its own, view only
 const PREVIEW = '__preview';
@@ -137,6 +139,8 @@ function canWrite() { return grant().role === 'editor'; }
 function pendingQ(entity) { return (S.me.questionnaires || []).find((q) => !q.submitted && (!entity || q.entity === entity)); }
 // messages are shared by the people of one entity (family, France Aufguss), but open from every space
 function hasChannel() { return S.me.entities.some((x) => (x.features || []).includes('messages')); }
+// short lines for Claude: Janko only, open from every space
+function journalOn() { return S.me.entities.some((x) => (x.features || []).includes('journal')); }
 function feature(f) { return (grant().features || []).includes(f); }
 
 function drawHeader() {
@@ -160,12 +164,14 @@ function drawHeader() {
     if (b.dataset.tab === 'ops') b.hidden = !!pendingQ(S.entity) || feature('overview');
     if (b.dataset.tab === 'docs') b.hidden = !(S.me.preview || feature('documents'));
   });
+  const jb = document.querySelector('nav [data-tab=journal]');
+  jb.hidden = !journalOn(); jb.textContent = S.questions ? `Saisir (${S.questions})` : 'Saisir';
   if ((pendingQ(S.entity) && S.tab !== 'msg') || (S.tab === 'docs' && !S.me.preview && !feature('documents')) || (S.tab === 'import' && !feature('import')) || (S.tab === 'ops' && feature('overview'))) S.tab = 'dash';
 }
 
 function showTab(tab) {
   S.tab = tab;
-  $('title').textContent = tab === 'docs' ? 'Documents' : grant().label;
+  $('title').textContent = tab === 'docs' ? 'Documents' : tab === 'journal' ? 'Saisir' : grant().label;
   document.querySelectorAll('nav button').forEach((b) => b.classList.toggle('on', b.dataset.tab === tab));
   refresh();
 }
@@ -375,7 +381,7 @@ async function loadOps(list) {
   } catch (e) { list.textContent = ''; list.appendChild(h('div', { class: 'muted' }, e.message)); }
 }
 
-function refresh() { if (S.tab === 'ops') drawOps(); else if (S.tab === 'import') drawImport(); else if (S.tab === 'msg') drawMessages(); else if (S.tab === 'docs') drawDocs(); else drawDash(); }
+function refresh() { if (S.tab === 'ops') drawOps(); else if (S.tab === 'import') drawImport(); else if (S.tab === 'msg') drawMessages(); else if (S.tab === 'docs') drawDocs(); else if (S.tab === 'journal') drawJournal(); else drawDash(); }
 
 // ---------- detail ----------
 async function openDetail(id) {
@@ -595,6 +601,51 @@ async function drawMessages() {
         h('button', { class: 'btn light', type: 'button', onclick: () => change(m.message_id, m.done ? 'reopen' : 'done') }, m.done ? 'Rouvrir' : 'Marquer traité'),
         m.mine ? h('button', { class: 'btn light', type: 'button', onclick: () => { if (confirm('Supprimer ce message ?')) change(m.message_id, 'delete'); } }, 'Supprimer') : null))));
   } catch (e) { list.textContent = e.message; }
+}
+
+// ---------- short lines (money, time), recorded once a day by Claude ----------
+async function drawJournal() {
+  const main = $('main'); main.textContent = '';
+  const box = h('textarea', { maxlength: '4000', rows: '4', 'aria-label': 'Nouvelles lignes', placeholder: 'boulanger 4,50 CB moi\ncourses 32 wallet fam\n9h-11h OYA' });
+  box.value = S.drafts.journal || '';
+  box.addEventListener('input', () => { S.drafts.journal = box.value; });
+  const send = h('button', { class: 'btn', type: 'button', onclick: async () => {
+    if (!box.value.trim()) return;
+    send.disabled = true;
+    try { const x = await call('add_journal', { p_body: box.value }); delete S.drafts.journal; toast(x.n > 1 ? `${x.n} lignes notées` : 'Noté'); drawJournal(); }
+    catch (e) { toast(e.message, true); send.disabled = false; }
+  } }, 'Noter');
+  const last = h('span', { class: 'muted' });
+  main.appendChild(h('section', { class: 'card' }, h('h2', {}, 'Argent et temps'),
+    h('p', { class: 'muted', style: 'margin-top:0' }, 'Une ligne par opération ou activité. Sans date : aujourd\'hui. Visible par vous seul.'),
+    box, h('div', { class: 'actions', style: 'align-items:center' }, send, last)));
+  const list = h('div', {}, h('div', { class: 'muted' }, 'Chargement…')); main.appendChild(list);
+  let j;
+  try { j = await call('journal'); } catch (e) { list.textContent = e.message; return; }
+  if (S.tab !== 'journal' || !list.isConnected) return;
+  S.questions = j.questions; drawHeader();
+  last.textContent = j.last_check ? 'Dernier contrôle : ' + new Date(j.last_check).toLocaleString('fr-FR', { dateStyle: 'short', timeStyle: 'short' }) : 'Contrôle chaque matin';
+  list.textContent = '';
+  [['question', 'À préciser'], ['new', 'En attente du contrôle'], ['done', 'Enregistré']].forEach(([st, title]) => {
+    const rows = j.entries.filter((x) => x.status === st);
+    if (rows.length) list.appendChild(h('section', { class: 'card' }, h('h2', {}, title), rows.map(journalRow)));
+  });
+}
+
+function journalRow(x) {
+  const act = async (fn, args, ok) => { try { await call(fn, args); toast(ok); drawJournal(); } catch (e) { toast(e.message, true); } };
+  const key = 'journal' + x.id;
+  const input = h('input', { type: 'text', maxlength: '1000', 'aria-label': `Réponse pour : ${x.body}`, placeholder: x.status === 'done' ? 'Correction…' : 'Réponse…', oninput: (e) => { S.drafts[key] = e.target.value; } });
+  input.value = S.drafts[key] || '';
+  const form = h('form', { class: 'row', style: 'margin-top:.4rem', hidden: x.status !== 'question' && !input.value, onsubmit: (e) => {
+    e.preventDefault(); if (!input.value.trim()) return;
+    const v = input.value; delete S.drafts[key]; act('reply_journal', { p_entry_id: x.id, p_body: v }, 'Noté');
+  } }, input, h('button', { class: 'btn', type: 'submit', style: 'flex:0 0 auto' }, 'OK'));
+  return h('div', { class: 'msg' }, h('div', { class: 'b' }, x.body), x.result ? h('div', { class: 'muted' }, x.result) : null,
+    x.dialog.map((d) => h('div', { class: 'comment' }, h('small', {}, d.by === 'jan' ? 'Vous : ' : 'Claude : '), d.text)), form,
+    h('div', { class: 'f' }, h('span', { class: 'muted' }, new Date(x.at).toLocaleString('fr-FR', { dateStyle: 'short', timeStyle: 'short' })),
+      x.status !== 'question' ? h('button', { class: 'btn light', type: 'button', onclick: () => { form.hidden = false; input.focus(); } }, x.status === 'done' ? 'Corriger' : 'Préciser') : null,
+      !x.recorded ? h('button', { class: 'btn light', type: 'button', onclick: () => act('cancel_journal', { p_entry_id: x.id }, 'Annulé') }, 'Annuler') : null));
 }
 
 // ---------- bank statement import ----------
