@@ -753,7 +753,11 @@ function drawMapping(box, p, name) {
 }
 
 // ---------- start ----------
-sb.auth.onAuthStateChange((event) => {
-  if (event === 'SIGNED_OUT') { S.me = null; S.lookups = {}; }
+sb.auth.onAuthStateChange((event, session) => {
+  const uid = session ? session.user.id : null;
+  // SIGNED_IN also fires each time the page comes back to the front (file picker, other app): same person, keep the screen as it is
+  if (event === 'SIGNED_IN' && S.me && uid === S.uid) return;
+  if (uid !== S.uid) { S.me = null; S.entity = null; S.docs = null; S.channel = null; S.questions = 0; S.drafts = {}; S.lookups = {}; }
+  S.uid = uid;
   if (['INITIAL_SESSION', 'SIGNED_IN', 'SIGNED_OUT'].includes(event)) setTimeout(render, 0);
 });
