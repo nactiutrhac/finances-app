@@ -80,6 +80,9 @@
   .fill { height:100%; background:var(--brand); border-radius:0 4px 4px 0; }
   .fill.over { background:var(--neg); }
   .mark { position:absolute; top:-3px; width:2px; height:14px; background:var(--ink); box-shadow:0 0 0 1px #fff; }
+  .chart { margin-bottom:1rem; } .chart h3 { font-size:.9rem; margin:0; }
+  .plot { height:190px; touch-action:pan-y; cursor:crosshair; } .plot svg { display:block; } .plot:focus-visible { outline:2px solid var(--brand); }
+  .plot .ax { font-size:11px; fill:var(--muted); } .read { font-size:.85rem; color:var(--muted); min-height:1.4rem; } .read b { font-size:1.05rem; color:var(--ink); }
   .example { border:2px dashed var(--warn); color:var(--warn); background:#fff4e5; border-radius:8px; padding:.5rem .6rem; margin:.6rem 0; }
   summary { cursor:pointer; font-weight:600; }
   .center { text-align:center; padding:3rem 1rem; }
@@ -117,6 +120,6 @@
         integrity="sha384-8iyj9fdzaHyaEbnrpV+/XO7DfQDpyCLUCXjvf8ZUSCdo2V6Tl2aFEkgp+PKsaN+p"
         crossorigin="anonymous"></script>
 <script src="csv.js?v=2"></script>
-<script src="app.js?v=8"></script>
+<script src="app.js?v=9"></script>
 </body>
 </html>
