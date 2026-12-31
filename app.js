@@ -220,6 +220,7 @@ function fillWidget(card, d, description) {
     return;
   }
   if (d.display === 'bars') { card.appendChild(bars(rows, cols)); return; }
+  if (cols.some((c) => c.role === 'line')) { lineCharts(card, rows, cols); return; }
   const LIMIT = 12; let shown = LIMIT;
   const wrap = h('div', { class: 'scroll' });
   const more = h('button', { class: 'btn light more' });
@@ -254,6 +255,76 @@ function bars(rows, cols) {
         h('div', { class: 'fill' + (over ? ' over' : ''), style: `width:${pc(n(r, V))}` }),
         n(r, T) ? h('div', { class: 'mark', style: `left:calc(${pc(n(r, T))} - 2px)` }) : null));
   }), h('div', { class: 'muted', style: 'margin-top:.5rem' }, `Barre : ${V.label.toLowerCase()}. Trait vertical : ${T.label.toLowerCase()}.`));
+}
+
+// one chart per column with role line (first column = day). Solid = until today, dashed = forecast.
+function lineCharts(card, rows, cols) {
+  const D = cols[0].col, now = rows.reduce((a, r, i) => (r[D] <= today() ? i : a), 0);
+  cols.filter((c) => c.role === 'line').forEach((c) => {
+    const extra = cols.filter((x) => x.with === c.col);
+    const val = (i) => Number(rows[i][c.col]);
+    const read = h('div', { class: 'read', 'aria-live': 'polite' });
+    const box = h('div', { class: 'plot', tabindex: '0', role: 'img' });
+    const v = rows.map((_, i) => val(i));
+    const low = v.indexOf(Math.min(...v)), under = v.findIndex((x, i) => i >= now && x < 0);
+    const note = c.zero ? (under >= 0 ? `Sous zéro à partir du ${fmt(rows[under][D], 'date')}. ` : '') + `Plus bas : ${fmt(v[low], 'eur')} le ${fmt(rows[low][D], 'date')}.` : '';
+    box.setAttribute('aria-label', `${c.label}, du ${fmt(rows[0][D], 'date')} au ${fmt(rows[rows.length - 1][D], 'date')}. Aujourd'hui ${fmt(v[now], 'eur')}, à la fin ${fmt(v[v.length - 1], 'eur')}. ${note}`);
+    card.appendChild(h('div', { class: 'chart' }, h('h3', {}, c.label), read, box, note ? h('div', { class: under >= 0 ? 'lock' : 'muted' }, note) : null));
+    drawLine(box, read, rows, D, c, extra, v, now);
+  });
+  const ends = rows.filter((r, i) => i === rows.length - 1 || rows[i + 1][D].slice(0, 7) !== r[D].slice(0, 7));
+  const show = cols.slice(1);
+  card.appendChild(h('div', { class: 'muted' }, 'Trait plein : réel. Pointillé : prévu. Touchez une courbe pour lire un jour.'));
+  card.appendChild(h('details', { style: 'margin-top:.5rem' }, h('summary', {}, 'Chiffres en fin de mois'), h('div', { class: 'scroll' }, h('table', {},
+    h('thead', {}, h('tr', {}, h('th', {}, 'Jour'), show.map((c) => h('th', { class: 'num' }, c.label)))),
+    h('tbody', {}, ends.map((r) => h('tr', {}, h('td', {}, fmt(r[D], 'date')), show.map((c) => h('td', { class: 'num' }, fmt(r[c.col], 'eur'))))))))));
+}
+
+function drawLine(box, read, rows, D, c, extra, v, now) {
+  const E = (tag, at, text) => { const e = document.createElementNS('http://www.w3.org/2000/svg', tag); for (const k in at) e.setAttribute(k, at[k]); if (text) e.textContent = text; return e; };
+  const n = rows.length, H = 190, T = 14, B = 22, R = 8;
+  let lo = Math.min(...v), hi = Math.max(...v); if (c.zero) { lo = Math.min(lo, 0); hi = Math.max(hi, 0); }
+  const raw = ((hi - lo) || 1) / 4, mag = 10 ** Math.floor(Math.log10(raw)), step = [1, 2, 5, 10].find((k) => k * mag >= raw) * mag;
+  lo = Math.floor(lo / step) * step; hi = Math.ceil(hi / step) * step; if (hi === lo) hi += step;
+  const lab = (x) => Math.round(x).toLocaleString('fr-FR');
+  const y = (x) => T + ((hi - x) / (hi - lo)) * (H - T - B);
+  let W = 0, L = 0, x, cross, dot, at = now;
+  const pick = (i) => {
+    at = Math.max(0, Math.min(n - 1, i));
+    cross.setAttribute('x1', x(at)); cross.setAttribute('x2', x(at)); dot.setAttribute('cx', x(at)); dot.setAttribute('cy', y(v[at]));
+    read.textContent = '';
+    read.append(h('b', {}, fmt(v[at], 'eur')), ` ${fmt(rows[at][D], 'date')}${at > now ? ' (prévu)' : at === now ? ' (aujourd\'hui)' : ''}`,
+      extra.length ? h('div', { class: 'muted' }, extra.map((k) => `${k.label} ${fmt(rows[at][k.col], 'eur')}`).join(' · ')) : '');
+  };
+  const paint = () => {
+    if (!box.clientWidth || box.clientWidth === W) return;
+    W = box.clientWidth; box.textContent = '';
+    const svg = E('svg', { width: W, height: H, 'aria-hidden': 'true' });
+    const ticks = []; for (let t = lo; t <= hi + step / 2; t += step) ticks.push(t);
+    L = Math.max(...ticks.map((t) => lab(t).length)) * 6.5 + 8; x = (i) => L + (i / Math.max(1, n - 1)) * (W - L - R);
+    ticks.forEach((t) => {
+      const zero = c.zero && Math.abs(t) < step / 1e3;
+      svg.append(E('line', { x1: L, x2: W - R, y1: y(t), y2: y(t), stroke: zero ? 'var(--muted)' : 'var(--line)' }), E('text', { x: L - 6, y: y(t) + 4, 'text-anchor': 'end', class: 'ax' }, lab(t)));
+    });
+    let last = -99;
+    rows.forEach((r, i) => {
+      if (r[D].slice(8) !== '01' || x(i) - last < 46 || x(i) > W - 22) return;
+      last = x(i);
+      const m = new Date(r[D] + 'T12:00:00').toLocaleDateString('fr-FR', { month: 'short' });
+      svg.append(E('line', { x1: x(i), x2: x(i), y1: H - B, y2: H - B + 4, stroke: 'var(--muted)' }), E('text', { x: x(i), y: H - 5, 'text-anchor': 'middle', class: 'ax' }, r[D].slice(5, 7) === '01' ? `${m} ${r[D].slice(2, 4)}` : m));
+    });
+    svg.append(E('line', { x1: x(now), x2: x(now), y1: T, y2: H - B, stroke: 'var(--muted)', 'stroke-dasharray': '2 3' }), E('text', { x: x(now) + 4, y: 10, class: 'ax' }, 'aujourd\'hui'));
+    const path = (a, b) => { let d = ''; for (let i = a; i <= b; i++) d += `${d ? 'L' : 'M'}${x(i).toFixed(1)} ${y(v[i]).toFixed(1)}`; return d; };
+    const st = { fill: 'none', stroke: 'var(--brand)', 'stroke-width': 2, 'stroke-linejoin': 'round' };
+    svg.append(E('path', { d: path(0, now), ...st })); if (now < n - 1) svg.append(E('path', { d: path(now, n - 1), ...st, 'stroke-dasharray': '5 3' }));
+    cross = E('line', { y1: T, y2: H - B, stroke: 'var(--ink)', 'stroke-width': 1 }); dot = E('circle', { r: 4, fill: 'var(--brand)', stroke: '#fff', 'stroke-width': 2 });
+    svg.append(cross, dot); box.appendChild(svg); pick(at);
+  };
+  const move = (e) => { if (x) pick(Math.round(((e.clientX - box.getBoundingClientRect().left - L) / (W - L - R)) * (n - 1))); };
+  box.addEventListener('pointermove', move); box.addEventListener('pointerdown', move);
+  box.addEventListener('pointerleave', (e) => { if (e.pointerType === 'mouse') pick(now); });
+  box.addEventListener('keydown', (e) => { const k = { ArrowLeft: -1, ArrowRight: 1, PageUp: -30, PageDown: 30 }[e.key]; if (k) { e.preventDefault(); pick(at + k); } });
+  new ResizeObserver(paint).observe(box); paint();
 }
 
 // ---------- what the other person sees (view only, no function) ----------
