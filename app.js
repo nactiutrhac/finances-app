@@ -87,11 +87,24 @@ async function call(fn, args) {
 function openSheet(...content) {
   const p = $('panel'); p.textContent = '';
   p.appendChild(h('button', { class: 'close', 'aria-label': 'Fermer', onclick: closeSheet }, '×'));
-  content.forEach((c) => p.appendChild(c));
+  content.forEach((c) => { if (c) p.appendChild(c); });
   $('sheet').classList.add('open');
 }
 function closeSheet() { $('sheet').classList.remove('open'); }
 $('sheet').addEventListener('click', (e) => { if (e.target.id === 'sheet') closeSheet(); });
+
+// ---------- demo mode (invented data, schema showcase) ----------
+// While it is open nothing real is on screen: no other space, no messages, no documents, no names.
+// The address ends in #demo, so a reload or a bookmark opens the demo directly, never the real figures first.
+const DEMO = 'showcase';
+const demoOn = () => location.hash === '#demo';
+function setDemo(on) {
+  history.replaceState(null, '', location.pathname + location.search + (on ? '#demo' : ''));
+  closeSheet(); $('main').textContent = '';
+  S.entity = on ? DEMO : S.me.entities[0].entity; S.tab = 'dash'; S.search = ''; S.showDeleted = false;
+  drawHeader(); render(); window.scrollTo(0, 0);
+}
+window.addEventListener('hashchange', () => { if (S.me) setDemo(demoOn()); });
 
 // ---------- app shell ----------
 let rendering = null;
@@ -114,6 +127,8 @@ async function doRender() {
       S.me = await call('me');
       if (!S.me.entities.length) throw new Error('Aucun accès configuré pour ce compte.');
       const first = pendingQ();
+      if (demoOn() && !S.me.entities.some((x) => x.entity === DEMO)) history.replaceState(null, '', location.pathname);
+      if (demoOn()) S.entity = DEMO;
       S.entity = S.entity || (first ? first.entity : S.me.entities[0].entity);
       if (journalOn()) call('journal').then((j) => { S.questions = j.questions; if (S.me) drawHeader(); }, () => {});
     }
@@ -136,33 +151,35 @@ const inPreview = () => S.entity === PREVIEW;
 function grant() { return S.me.entities.find((x) => x.entity === S.entity) || { label: `Ce que ${S.me.preview} voit`, role: 'viewer', features: ['overview'] }; }
 function canWrite() { return grant().role === 'editor'; }
 // questionnaire still to answer (for one entity, or any)
-function pendingQ(entity) { return (S.me.questionnaires || []).find((q) => !q.submitted && (!entity || q.entity === entity)); }
+function pendingQ(entity) { return (demoOn() ? [] : S.me.questionnaires || []).find((q) => !q.submitted && (!entity || q.entity === entity)); }
 // messages are shared by the people of one entity (family, France Aufguss), but open from every space
-function hasChannel() { return S.me.entities.some((x) => (x.features || []).includes('messages')); }
+function hasChannel() { return !demoOn() && S.me.entities.some((x) => (x.features || []).includes('messages')); }
 // short lines for Claude: Janko only, open from every space
-function journalOn() { return S.me.entities.some((x) => (x.features || []).includes('journal')); }
+function journalOn() { return !demoOn() && S.me.entities.some((x) => (x.features || []).includes('journal')); }
 function feature(f) { return (grant().features || []).includes(f); }
 
 function drawHeader() {
-  const g = grant();
+  const g = grant(), demo = demoOn();
   $('title').textContent = g.label;
   const who = $('who'); who.textContent = '';
   // a partner's space stays out of the switch of people who have other spaces
   const own = S.me.entities.filter((x) => !(x.features || []).includes('partner'));
   const spaces = (own.length ? own : S.me.entities).concat(S.me.preview ? [{ entity: PREVIEW, label: S.me.preview }] : []);
-  const many = spaces.length > 1;
+  const many = spaces.length > 1 && !demo;
   $('switch').hidden = !many;
   $('switch').textContent = '';
   if (many) spaces.forEach((x) => $('switch').appendChild(h('button', { type: 'button', class: x.entity === S.entity ? 'on' : '',
-    'aria-pressed': String(x.entity === S.entity), onclick: () => { if (x.entity !== S.entity) { S.entity = x.entity; S.search = ''; render(); } } }, spaces.length > 2 ? x.label.split(' (')[0] : x.label)));
-  who.appendChild(h('button', { class: 'btn light', style: 'padding:.3rem .6rem;margin-left:.4rem', onclick: signOut, title: S.me.name }, 'Quitter'));
+    'aria-pressed': String(x.entity === S.entity), onclick: () => { if (x.entity === DEMO) return setDemo(true); if (x.entity !== S.entity) { S.entity = x.entity; S.search = ''; render(); } } }, spaces.length > 2 ? x.label.split(' (')[0] : x.label)));
+  who.appendChild(demo
+    ? h('button', { class: 'btn light', style: 'padding:.3rem .6rem;margin-left:.4rem', onclick: () => { if (confirm('Quitter la démo ?')) setDemo(false); } }, 'Fermer la démo')
+    : h('button', { class: 'btn light', style: 'padding:.3rem .6rem;margin-left:.4rem', onclick: signOut, title: S.me.name }, 'Quitter'));
   document.querySelectorAll('nav button').forEach((b) => {
     b.onclick = () => (b.dataset.tab === 'add' ? openForm() : showTab(b.dataset.tab));
     if (b.dataset.tab === 'msg') { b.hidden = !hasChannel(); b.textContent = S.me.unread ? `Messages (${S.me.unread})` : 'Messages'; }
     if (b.dataset.tab === 'add') b.hidden = !canWrite() || !!pendingQ(S.entity) || !!S.me.preview; // Janko enters with Claude
     if (b.dataset.tab === 'import') b.hidden = !(canWrite() && feature('import')) || !!pendingQ(S.entity);
     if (b.dataset.tab === 'ops') b.hidden = !!pendingQ(S.entity) || feature('overview');
-    if (b.dataset.tab === 'docs') b.hidden = !(S.me.preview || feature('documents'));
+    if (b.dataset.tab === 'docs') b.hidden = demo || !(S.me.preview || feature('documents'));
   });
   const jb = document.querySelector('nav [data-tab=journal]');
   jb.hidden = !journalOn(); jb.textContent = S.questions ? `Saisir (${S.questions})` : 'Saisir';
@@ -191,6 +208,7 @@ async function drawDash() {
   const entity = S.entity;
   const widgets = S.me.widgets.filter((w) => w.entity === S.entity);
   if (!widgets.length) { main.appendChild(h('div', { class: 'center muted' }, 'Aucun élément de tableau de bord.')); return; }
+  if (demoOn()) main.appendChild(h('div', { class: 'example', style: 'margin-top:0' }, h('b', {}, 'DÉMO'), ' Toutes les données sont fictives.'));
   const slots = widgets.map((w) => {
     const c = h('section', { class: 'card' }, h('h2', {}, w.label), h('div', { class: 'muted' }, 'Chargement…'));
     main.appendChild(c); return [w, c];
@@ -445,7 +463,7 @@ async function loadOps(list) {
           o.phase === 'PENDING' ? h('span', { class: 'tag warn' }, 'en attente') : null,
           o.to_review ? h('span', { class: 'tag warn' }, 'à vérifier') : null,
           o.n_comments > 0 ? h('span', { class: 'tag' }, `💬 ${o.n_comments}`) : null,
-          o.lock_reason ? h('span', { class: 'tag' }, '🔒') : null),
+          o.lock_reason && !demoOn() ? h('span', { class: 'tag' }, '🔒') : null),
         h('div', { class: 's' }, `${fmt(o.date_action, 'date')} · ${o.sub_category} · ${o.payment_method}${o.entered_by ? ' · ' + o.entered_by : ''}`),
         o.note ? h('div', { class: 'n' }, o.note) : o.description ? h('div', { class: 'n muted' }, o.description) : null),
       h('div', { class: 'a ' + sign(o.amount) }, fmt(o.amount, 'eur')))));
@@ -486,11 +504,11 @@ async function openDetail(id) {
   } }, 'Envoyer');
   openSheet(
     h('h2', { class: sign(o.amount) }, fmt(o.amount, 'eur'), o.deleted_at ? ' (supprimée)' : ''),
-    o.lock_reason ? h('div', { class: 'lock' }, '🔒 ' + o.lock_reason) : null,
+    o.lock_reason && !demoOn() ? h('div', { class: 'lock' }, '🔒 ' + o.lock_reason) : null,
     h('dl', {}, F.flatMap(([k, v]) => [h('dt', {}, k), h('dd', {}, v)])),
     actions,
-    h('h3', { style: 'font-size:.95rem;margin-top:1.2rem' }, 'Commentaires'),
-    comments, box, h('div', { class: 'actions' }, send));
+    ...(demoOn() ? [] : [h('h3', { style: 'font-size:.95rem;margin-top:1.2rem' }, 'Commentaires'),
+    comments, box, h('div', { class: 'actions' }, send)]));
 }
 
 async function act(fn, id, okMsg) {
